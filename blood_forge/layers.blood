@@ -1,0 +1,425 @@
+namespace blood_forge
+
+// =============================================================================
+// MTG 7-Layer Continuous Effects, Static Abilities & SVar Evaluator
+// Mirrors fast-engine's touchTraits dirty-bit memoization & RuleIndex statics.
+// =============================================================================
+
+pub fn parse_i32_signed(s: str) -> i32 {
+    let t = s.trim()
+    let tb: [u8] = t
+    if tb.len() == 0u64 { return 0i32 }
+    let neg: bool = false
+    let start: u64 = 0u64
+    if tb[0] == '-' {
+        neg = true
+        start = 1u64
+    } else if tb[0] == '+' {
+        start = 1u64
+    }
+    let val: i32 = 0i32
+    let i: u64 = start
+    while i < tb.len() {
+        let ch: u8 = tb[i]
+        if ch >= '0' && ch <= '9' {
+            val = val * 10i32 + (ch - '0').to_i32()
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    if neg { -val } else { val }
+}
+
+pub fn parse_u32_simple(s: str) -> u32 {
+    let v = parse_i32_signed(s)
+    if v < 0i32 { 0u32 } else { v.to_u32() }
+}
+
+/// Evaluates a Forge SVarCompare expression like "GE1", "LE10", "EQ4", "GT0", "LT5", "NE0".
+pub fn compare_svar(val: i32, cmp_s: str) -> bool {
+    let c = cmp_s.trim()
+    if c.is_empty() { return val >= 1i32 }
+    if c.starts_with("GE") { return val >= parse_i32_signed(c[2..].clone()) }
+    if c.starts_with("LE") { return val <= parse_i32_signed(c[2..].clone()) }
+    if c.starts_with("EQ") { return val == parse_i32_signed(c[2..].clone()) }
+    if c.starts_with("GT") { return val > parse_i32_signed(c[2..].clone()) }
+    if c.starts_with("LT") { return val < parse_i32_signed(c[2..].clone()) }
+    if c.starts_with("NE") { return val != parse_i32_signed(c[2..].clone()) }
+    val >= parse_i32_signed(c)
+}
+
+/// Counts a player's devotion to a color across all active (non-phased-out) permanents they control.
+pub fn Game.count_devotion(g: Game, player_idx: u32, color_name: str) -> i32 {
+    let total: i32 = 0i32
+    for c in g.cards {
+        if c.controller == player_idx && (c.zone is .Battlefield) && !c.phased_out {
+            let mc = c.rules.mana_cost
+            if color_name == "Black" { total += mc.pip_b.to_i32() }
+            else if color_name == "White" { total += mc.pip_w.to_i32() }
+            else if color_name == "Blue" { total += mc.pip_u.to_i32() }
+            else if color_name == "Red" { total += mc.pip_r.to_i32() }
+            else if color_name == "Green" { total += mc.pip_g.to_i32() }
+        }
+    }
+    total
+}
+
+/// Evaluates a Forge numeric expression or SVar on `source_idx`.
+pub fn Game.eval_svar_i32(
+    g: Game,
+    source_idx: u64,
+    expr_or_key: str,
+    trigger_life_amount: i32,
+    triggered_was_attacking: bool,
+    x_paid: i32,
+) -> i32 {
+    let key = expr_or_key.trim()
+    if key.is_empty() { return 0i32 }
+    if key == "AFLifeLost" { return g.last_af_life_lost }
+
+    // If pure signed integer literal, return directly
+    let kb: [u8] = key
+    if (kb[0] >= '0' && kb[0] <= '9') || kb[0] == '-' || kb[0] == '+' {
+        return parse_i32_signed(key)
+    }
+
+    let src = g.cards[source_idx]
+    let raw = src.get_svar(key)
+    let expr = if raw.is_empty() { key } else { raw }
+
+    if expr.starts_with("Number$$") {
+        return parse_i32_signed(expr[7..].clone())
+    }
+    if expr == "Count$$CardPower" {
+        return src.net_power()
+    }
+    if expr == "Count$$CardToughness" {
+        return src.net_toughness()
+    }
+    if expr == "Count$$AttackersDeclared" {
+        return g.attackers_declared_this_turn.to_i32()
+    }
+    if expr == "Count$$ResolvedThisTurn" {
+        return src.resolved_this_turn.to_i32()
+    }
+    if expr == "Count$$xPaid" {
+        return x_paid
+    }
+    if expr == "TriggerCount$$LifeAmount" {
+        return trigger_life_amount
+    }
+    if expr == "Remembered$$Amount" {
+        return src.remembered_cards.len().to_i32()
+    }
+    if expr == "RememberedLKI$$CardManaCost" {
+        if !src.remembered_lki_cmc.is_empty() {
+            return src.remembered_lki_cmc[0].to_i32()
+        }
+        return 0i32
+    }
+    if expr.starts_with("Count$$Devotion.") {
+        let cname: str = expr[15..].clone()
+        return g.count_devotion(src.controller, cname)
+    }
+    if expr.starts_with("Count$$ValidGraveyard ") {
+        let valid_s: str = expr[21..].trim()
+        let cnt: i32 = 0i32
+        for c in g.cards {
+            if c.zone is .Graveyard {
+                let pv = c.prop_view(false)
+                let ct = c.active_card_type()
+                if card_matches_valid_expr_full(pv, ct, c.active_name(), valid_s, src.controller, src.id, src.attached_to_card, 0i32) {
+                    cnt += 1i32
+                }
+            }
+        }
+        return cnt
+    }
+    if expr.starts_with("Count$$Valid ") {
+        let valid_s: str = expr[12..].trim()
+        let cnt: i32 = 0i32
+        for c in g.cards {
+            if (c.zone is .Battlefield) && !c.phased_out {
+                let pv = c.prop_view(false)
+                let ct = c.active_card_type()
+                if card_matches_valid_expr_full(pv, ct, c.active_name(), valid_s, src.controller, src.id, src.attached_to_card, 0i32) {
+                    cnt += 1i32
+                }
+            }
+        }
+        return cnt
+    }
+    if expr.starts_with("TriggeredCard$$Valid ") {
+        let valid_s: str = expr[20..].trim()
+        if valid_s.contains("attacking") {
+            return if triggered_was_attacking { 1i32 } else { 0i32 }
+        }
+        return 0i32
+    }
+    if expr == "PlayerCountOpponents$$LowestLifeTotal" {
+        let opp = g.lowest_life_opponent(src.controller)
+        if opp >= 0i32 { return g.players[opp.to_u64()].life }
+        return 999i32
+    }
+    parse_i32_signed(expr)
+}
+
+priv fn parse_keyword_list_bits(raw: str) -> u32 {
+    let mask: u32 = 0u32
+    let parts = raw.split("&")
+    for p in parts {
+        let kw = p.trim()
+        mask |= keyword_bit_for(kw)
+    }
+    mask
+}
+
+/// Recomputes all 7-layer continuous effects & static abilities using TraitIndex (O(k) indexed scan!).
+/// Gated by `g.traits_dirty` (fast-engine's touchTraits memoization: O(1) no-op when clean!).
+pub fn Game.recompute_continuous_layers(mut g: Game) {
+    g.ensure_trait_index()
+    if !g.traits_dirty { return }
+    g.traits_dirty = false
+    g.verify_trait_index()
+
+    // 1. Reset computed layer fields on active BF cards (and reset any stale cards)
+    let bf = g.trait_index.bf_indices.clone()
+    for ci in bf {
+        g.cards[ci].layer_power_mod = 0i32
+        g.cards[ci].layer_toughness_mod = 0i32
+        g.cards[ci].layer_keywords_add = 0u32
+        g.cards[ci].layer_types_add = 0u32
+        g.cards[ci].layer_types_remove = false
+        g.cards[ci].layer_cant_block = false
+        g.cards[ci].layer_cant_attack = false
+        g.cards[ci].layer_must_attack_player = -1i32
+    }
+
+    // 2a. Apply indexed CantBlock & CantAttack statics (O(k) instead of O(N)!)
+    let cb_srcs = g.trait_index.statics_cant_block.clone()
+    for si in cb_srcs {
+        let statics = if g.cards[si].transformed && g.cards[si].rules.has_alt_face {
+            g.cards[si].rules.alt_statics.clone()
+        } else {
+            g.cards[si].rules.statics.clone()
+        }
+        for st_line in statics {
+            let fp = parse_forge_params(st_line)
+            if fp.get_str("Mode") != "CantBlock" { continue }
+            let vc = fp.get_str("ValidCard")
+            if vc == "Card.Self" || vc.is_empty() {
+                g.cards[si].layer_cant_block = true
+            }
+        }
+    }
+    let ca_srcs = g.trait_index.statics_cant_attack.clone()
+    for si in ca_srcs {
+        let statics = if g.cards[si].transformed && g.cards[si].rules.has_alt_face {
+            g.cards[si].rules.alt_statics.clone()
+        } else {
+            g.cards[si].rules.statics.clone()
+        }
+        for st_line in statics {
+            let fp = parse_forge_params(st_line)
+            if fp.get_str("Mode") != "CantAttack" { continue }
+            let vc = fp.get_str("ValidCard")
+            if vc == "Card.Self" || vc.is_empty() {
+                g.cards[si].layer_cant_attack = true
+            }
+        }
+    }
+
+    // 2b. Apply indexed Continuous static abilities (Layers 4, 6, 7c) ONLY over TraitIndex.statics_continuous!
+    let cont_srcs = g.trait_index.statics_continuous.clone()
+    for si in cont_srcs {
+        let statics = if g.cards[si].transformed && g.cards[si].rules.has_alt_face {
+            g.cards[si].rules.alt_statics.clone()
+        } else {
+            g.cards[si].rules.statics.clone()
+        }
+        let src_id = g.cards[si].id
+        let src_ctrl = g.cards[si].controller
+        let src_attached = g.cards[si].attached_to_card
+
+        for st_line in statics {
+            let fp = parse_forge_params(st_line)
+            if fp.get_str("Mode") != "Continuous" { continue }
+            let check_svar = fp.get_str("CheckSVar")
+            if !check_svar.is_empty() {
+                let sv_val = g.eval_svar_i32(si, check_svar, 0i32, false, 0i32)
+                let cmp = fp.get_str("SVarCompare")
+                if !compare_svar(sv_val, cmp) { continue }
+            }
+            let az = fp.get_str("AffectedZone")
+            if !az.is_empty() && az != "Battlefield" { continue }
+            let aff_def = fp.get_str("AffectedDefined")
+            let aff = fp.get_str("Affected")
+
+            let add_p_s = fp.get_str("AddPower")
+            let add_t_s = fp.get_str("AddToughness")
+            let add_kw_s = fp.get_str("AddKeyword")
+            let add_type_s = fp.get_str("AddType")
+            let rem_types = fp.get_str("RemoveCardTypes") == "True"
+
+            let dp: i32 = if add_p_s.is_empty() { 0i32 } else { g.eval_svar_i32(si, add_p_s, 0i32, false, 0i32) }
+            let dt: i32 = if add_t_s.is_empty() { 0i32 } else { g.eval_svar_i32(si, add_t_s, 0i32, false, 0i32) }
+            let dkw: u32 = if add_kw_s.is_empty() { 0u32 } else { parse_keyword_list_bits(add_kw_s) }
+            let add_t_bit: u32 = if add_type_s == "Enchantment" { TYPE_ENCHANTMENT }
+                else if add_type_s == "Creature" { TYPE_CREATURE }
+                else if add_type_s == "Artifact" { TYPE_ARTIFACT }
+                else { 0u32 }
+
+            if aff_def == "Enchanted" || aff_def == "Equipped" {
+                if src_attached != 0u64 {
+                    if g.find_card_idx(src_attached) is .Some(tidx) {
+                        if (g.cards[tidx].zone is .Battlefield) && !g.cards[tidx].phased_out {
+                            let pv = g.cards[tidx].prop_view(false)
+                            let ct = g.cards[tidx].active_card_type()
+                            let ok = aff.is_empty() || card_matches_valid_expr_full(pv, ct, g.cards[tidx].active_name(), aff, src_ctrl, src_id, src_attached, 0i32)
+                            if ok {
+                                g.cards[tidx].layer_power_mod += dp
+                                g.cards[tidx].layer_toughness_mod += dt
+                                g.cards[tidx].layer_keywords_add |= dkw
+                                if rem_types { g.cards[tidx].layer_types_remove = true }
+                                g.cards[tidx].layer_types_add |= add_t_bit
+                            }
+                        }
+                    }
+                }
+            } else if aff_def == "Self" {
+                g.cards[si].layer_power_mod += dp
+                g.cards[si].layer_toughness_mod += dt
+                g.cards[si].layer_keywords_add |= dkw
+            } else if !aff.is_empty() {
+                for ti in bf {
+                    let pv = g.cards[ti].prop_view(false)
+                    let ct = g.cards[ti].active_card_type()
+                    if card_matches_valid_expr_full(pv, ct, g.cards[ti].active_name(), aff, src_ctrl, src_id, src_attached, 0i32) {
+                        g.cards[ti].layer_power_mod += dp
+                        g.cards[ti].layer_toughness_mod += dt
+                        g.cards[ti].layer_keywords_add |= dkw
+                        if rem_types { g.cards[ti].layer_types_remove = true }
+                        g.cards[ti].layer_types_add |= add_t_bit
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Apply active TempEffects (e.g. Territorial Hellkite MustAttack)
+    for eff in g.temp_effects {
+        let fp = parse_forge_params(eff.static_script)
+        let mode = fp.get_str("Mode")
+        if mode == "MustAttack" {
+            if g.find_card_idx(eff.source_card_id) is .Some(tidx) {
+                if (g.cards[tidx].zone is .Battlefield) && !g.cards[tidx].phased_out {
+                    g.cards[tidx].layer_must_attack_player = eff.chosen_player
+                }
+            }
+        } else if mode == "Continuous" {
+            let tid = if eff.target_card_id != 0u64 { eff.target_card_id } else { eff.source_card_id }
+            if g.find_card_idx(tid) is .Some(tidx) {
+                if (g.cards[tidx].zone is .Battlefield) && !g.cards[tidx].phased_out {
+                    if fp.get_str("RemoveCardTypes") == "True" {
+                        g.cards[tidx].layer_types_remove = true
+                    }
+                    let at = fp.get_str("AddType")
+                    if at == "Enchantment" { g.cards[tidx].layer_types_add |= TYPE_ENCHANTMENT }
+                    else if at == "Creature" { g.cards[tidx].layer_types_add |= TYPE_CREATURE }
+                }
+            }
+        }
+    }
+}
+
+/// Computes trigger multiplier from indexed S:Mode$ Panharmonicon permanents (e.g. Teysa Karlov).
+pub fn Game.panharmonicon_multiplier(g: Game, watcher_ctrl: u32, trigger_mode: str, cause_is_creature: bool, from: ZoneKind, dest: ZoneKind) -> u32 {
+    if g.trait_index.statics_panharmonicon.is_empty() { return 1u32 }
+    let mult: u32 = 1u32
+    for pi in g.trait_index.statics_panharmonicon {
+        let c = g.cards[pi]
+        if c.controller == watcher_ctrl {
+            for st in c.rules.statics {
+                if st.starts_with("Mode$ Panharmonicon") {
+                    let fp = parse_forge_params(st)
+                    let vm = fp.get_str("ValidMode")
+                    if !vm.is_empty() && !vm.contains(trigger_mode) { continue }
+                    let orig = fp.get_str("Origin")
+                    let dst = fp.get_str("Destination")
+                    if orig == "Battlefield" && !(from is .Battlefield) { continue }
+                    if dst == "Graveyard" && !(dest is .Graveyard) { continue }
+                    let vc = fp.get_str("ValidCause")
+                    if vc == "Creature" && !cause_is_creature { continue }
+                    mult += 1u32
+                }
+            }
+        }
+    }
+    mult
+}
+
+/// Computes effective mana cost applying commander tax + indexed S:Mode$ ReduceCost / RaiseCost statics!
+pub fn Game.effective_mana_cost(g: Game, player_idx: u32, card_idx: u64) -> ManaCostInfo {
+    let c = g.cards[card_idx]
+    let cost = c.rules.mana_cost
+    if c.zone is .Command {
+        cost.generic += c.commander_casts * 2u32
+        cost.cmc += c.commander_casts * 2u32
+    }
+    if g.trait_index.statics_cost_mod.is_empty() || cost.no_cost {
+        return cost
+    }
+    let pv = c.prop_view(false)
+    let ct = c.active_card_type()
+    let cname = c.active_name()
+    for si in g.trait_index.statics_cost_mod {
+        let src = g.cards[si]
+        for st in src.rules.statics {
+            let fp = parse_forge_params(st)
+            let mode = fp.get_str("Mode")
+            if mode == "ReduceCost" {
+                let vc = fp.get_str("ValidCard")
+                let vp = fp.get_str("Activator")
+                if vp == "You" && src.controller != player_idx { continue }
+                if !vc.is_empty() && !card_matches_valid_expr_full(pv, ct, cname, vc, src.controller, src.id, 0u64, 0i32) {
+                    continue
+                }
+                let red = parse_u32_simple(fp.get_str("Amount"))
+                let amt = if red > 0u32 { red } else { 1u32 }
+                if cost.generic >= amt { cost.generic -= amt } else { cost.generic = 0u32 }
+            } else if mode == "RaiseCost" {
+                let vc = fp.get_str("ValidCard")
+                if !vc.is_empty() && !card_matches_valid_expr_full(pv, ct, cname, vc, src.controller, src.id, 0u64, 0i32) {
+                    continue
+                }
+                let add = parse_u32_simple(fp.get_str("Amount"))
+                cost.generic += if add > 0u32 { add } else { 1u32 }
+            }
+        }
+    }
+    cost
+}
+
+/// Checks if a card in Graveyard can be cast via `S:Mode$ Continuous | MayPlay$ True | AffectedZone$ Graveyard` (e.g. Gravecrawler).
+pub fn Game.can_may_play_from_graveyard(g: Game, card_idx: u64) -> bool {
+    let c = g.cards[card_idx]
+    if !(c.zone is .Graveyard) { return false }
+    for st in c.rules.statics {
+        if st.contains("MayPlay$ True") && st.contains("AffectedZone$ Graveyard") {
+            let fp = parse_forge_params(st)
+            let is_pres = fp.get_str("IsPresent")
+            if is_pres.is_empty() { return true }
+            for cand in g.cards {
+                if (cand.zone is .Battlefield) && !cand.phased_out {
+                    let pv = cand.prop_view(false)
+                    let ct = cand.active_card_type()
+                    if card_matches_valid_expr_full(pv, ct, cand.active_name(), is_pres, c.owner, c.id, 0u64, 0i32) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}

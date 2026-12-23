@@ -1,0 +1,473 @@
+namespace blood_forge
+
+// =============================================================================
+// Forge .dck Parser, Format Banlist Loader, and Deck Legality Validator
+// Exact 1:1 output equivalence with MtgForgeHarness.runValidate()
+// =============================================================================
+
+pub struct DeckEntry {
+    pub name: str
+    pub qty: u32
+}
+
+pub struct DeckData {
+    pub name: str
+    pub path: str
+    pub commanders: Vec<DeckEntry>
+    pub main: Vec<DeckEntry>
+}
+
+pub struct ValidateResult {
+    pub valid: bool
+    pub deck_name: str
+    pub deck_path: str
+    pub format: str
+    pub commanders: Vec<str>
+    pub color_identity: str
+    pub total_cards: u32
+    pub commander_cards: u32
+    pub main_cards: u32
+    pub avg_nonland_cmc_x100: u64
+    pub creatures_power_le_2: u32
+    pub curve: [u32; 7]
+    pub types: [u32; 8]
+    pub pips: [u32; 6]
+    pub missing_cards: Vec<str>
+    pub illegal_cards: Vec<str>
+    pub color_identity_violations: Vec<str>
+    pub unsupported_cards: Vec<str>
+    pub ai_flagged_cards: Vec<str>
+    pub errors: Vec<str>
+    pub warnings: Vec<str>
+}
+
+pub fn load_commander_banlist(forge_dir: str) -> Set<str> needs { std.sys.Fs } {
+    let banned: Set<str> = Set.new()
+    let path = std.path.join(forge_dir, "res/formats/Casual/Commander.txt")
+    let txt = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return move banned
+        std.Malformed { .. } => return move banned
+    }
+    let lines = txt.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.starts_with("Banned:") {
+            let rest: str = trimmed[7..].clone()
+            let parts = rest.split(";")
+            for p in parts {
+                let cname = p.trim()
+                if !cname.is_empty() {
+                    banned.insert(move cname)
+                }
+            }
+        }
+    }
+    move banned
+}
+
+priv fn parse_u32_prefix(s: str) -> Option<u32> {
+    let b: [u8] = s
+    if b.len() == 0u64 { return .None }
+    let val: u32 = 0u32
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if ch >= '0' && ch <= '9' {
+            val = val * 10u32 + (ch - '0').to_u32()
+        } else {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(val)
+}
+
+pub fn parse_dck_text(text: str, path: str) -> DeckData {
+    let deck_name: str = ""
+    let commanders: Vec<DeckEntry> = []
+    let main: Vec<DeckEntry> = []
+    let section: str = ""
+
+    let lines = text.lines()
+    for raw in lines {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with("//") {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            let inner: view str = line[1..(line.len() - 1u64)]
+            section = inner.trim()
+            continue
+        }
+        if ascii_eq_ignore_case(section, "metadata") {
+            if line.starts_with("Name=") {
+                let nm: view str = line[5..]
+                deck_name = nm.trim().replace("/", "_")
+            }
+            continue
+        }
+        let is_main = ascii_eq_ignore_case(section, "Main")
+        let is_cmd = ascii_eq_ignore_case(section, "Commander")
+        if !is_main && !is_cmd { continue }
+
+        // Split at first space
+        let lb: [u8] = line
+        let sp: u64 = lb.len()
+        let i: u64 = 0u64
+        while i < lb.len() {
+            if lb[i] == ' ' { sp = i; break }
+            i += 1u64
+        }
+        if sp == 0u64 || sp >= lb.len() { continue }
+        let qty_str: view str = line[0..sp]
+        let .Some(qty) = parse_u32_prefix(qty_str) else { continue }
+        let rest_raw: view str = line[(sp + 1u64)..]
+        let rest = rest_raw.trim()
+
+        // Strip |SET... suffix
+        let rb: [u8] = rest
+        let pipe: u64 = rb.len()
+        let j: u64 = 0u64
+        while j < rb.len() {
+            if rb[j] == '|' { pipe = j; break }
+            j += 1u64
+        }
+        let card_name = if pipe < rb.len() {
+            let s: view str = rest[0..pipe]
+            s.trim()
+        } else {
+            rest
+        }
+        // Forge .dck foil suffix '+'
+        if card_name.ends_with("+") {
+            let s: view str = card_name[0..(card_name.len() - 1u64)]
+            card_name = s.trim()
+        }
+        if card_name.is_empty() { continue }
+        if is_cmd {
+            commanders.push(DeckEntry { name: move card_name, qty })
+        } else {
+            main.push(DeckEntry { name: move card_name, qty })
+        }
+    }
+
+    if deck_name.is_empty() {
+        deck_name = path.clone()
+    }
+
+    DeckData {
+        name: move deck_name,
+        path: path.clone(),
+        commanders: move commanders,
+        main: move main,
+    }
+}
+
+pub fn load_dck_file(path: str) -> DeckData needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    parse_dck_text(text, path)
+}
+
+priv fn is_basic_land_name(name: str) -> bool {
+    name == "Plains" || name == "Island" || name == "Swamp" || name == "Mountain" || name == "Forest"
+        || name == "Wastes" || name == "Snow-Covered Plains" || name == "Snow-Covered Island"
+        || name == "Snow-Covered Swamp" || name == "Snow-Covered Mountain" || name == "Snow-Covered Forest"
+        || name == "Snow-Covered Wastes"
+}
+
+/// Validates a deck matching MtgForgeHarness.runValidate() semantics and JSON fields.
+pub fn validate_deck(
+    mut db: CardDb,
+    deck: DeckData,
+    format_name: str,
+    banlist: Set<str>,
+) -> ValidateResult fails { ZipError } {
+    let missing_cards: Vec<str> = []
+    let illegal_cards: Vec<str> = []
+    let color_identity_violations: Vec<str> = []
+    let unsupported_cards: Vec<str> = []
+    let ai_flagged_cards: Vec<str> = []
+    let errors: Vec<str> = []
+    let warnings: Vec<str> = []
+    let cmd_names: Vec<str> = []
+
+    let raw_cmd_count: u32 = 0u32
+    let raw_main_count: u32 = 0u32
+    let combined_identity: u8 = 0u8
+    let is_commander = ascii_eq_ignore_case(format_name, "Commander")
+
+    // Merge all cards into single pool (matching deck.getAllCardsInASinglePool(true, false))
+    let pool_order: Vec<str> = []
+    let pool_qty: Map<str, u32> = Map.new()
+
+    // Process commander section
+    for e in deck.commanders {
+        raw_cmd_count += e.qty
+        let card_opt = db.get_card(e.name)?
+        if card_opt is .Some(rules) {
+            cmd_names.push(rules.name.clone())
+            combined_identity |= rules.color_identity
+            if is_commander && !rules.can_be_commander {
+                errors.push("Commander conformance: ${rules.name} cannot be a commander")
+            }
+            if pool_qty.get_view(rules.name) is .Some(prev) {
+                let new_q: u32 = prev + e.qty
+                pool_qty.insert(rules.name.clone(), new_q)
+            } else {
+                pool_order.push(rules.name.clone())
+                pool_qty.insert(rules.name.clone(), e.qty)
+            }
+        } else {
+            missing_cards.push(e.name.clone())
+        }
+    }
+
+    // Process main section
+    for e in deck.main {
+        raw_main_count += e.qty
+        let card_opt = db.get_card(e.name)?
+        if card_opt is .Some(rules) {
+            if pool_qty.get_view(rules.name) is .Some(prev) {
+                let new_q: u32 = prev + e.qty
+                pool_qty.insert(rules.name.clone(), new_q)
+            } else {
+                pool_order.push(rules.name.clone())
+                pool_qty.insert(rules.name.clone(), e.qty)
+            }
+        } else {
+            missing_cards.push(e.name.clone())
+        }
+    }
+
+    if !missing_cards.is_empty() {
+        let joined = std.text.join(missing_cards, ", ")
+        errors.push("Unrecognized cards in Forge DB: $joined")
+    }
+
+    if is_commander {
+        if raw_cmd_count == 0u32 {
+            errors.push("Commander conformance: Deck has no commander.")
+        } else if raw_cmd_count > 2u32 {
+            errors.push("Commander conformance: Too many commanders.")
+        }
+        let expected_total: u32 = 100u32
+        if raw_cmd_count + raw_main_count != expected_total {
+            let tot = raw_cmd_count + raw_main_count
+            errors.push("Deck conformance: Commander deck must have exactly 100 cards, found $tot.")
+        }
+    }
+
+    let curve: [u32; 7] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let types: [u32; 8] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let pips: [u32; 6] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let total_nonland_cmc: u64 = 0u64
+    let nonland_count: u64 = 0u64
+    let creatures_power_le_2: u32 = 0u32
+    let total_cards: u32 = 0u32
+
+    for cname in pool_order {
+        let qty: u32 = pool_qty.get(cname) ?? 0u32
+        total_cards += qty
+        let card_opt = db.get_card(cname)?
+        let .Some(rules) = card_opt else { continue }
+
+        if is_commander {
+            if banlist.contains(rules.name) {
+                illegal_cards.push(rules.name.clone())
+            }
+            if qty > 1u32 && !rules.card_type.is_basic() && !is_basic_land_name(rules.name) {
+                errors.push("Deck conformance: Singleton violation for ${rules.name} (qty=$qty)")
+            }
+            if !cmd_names.is_empty() && (rules.color_identity & (~combined_identity)) != 0u8 {
+                let ci_str = color_mask_to_str(rules.color_identity)
+                color_identity_violations.push("${rules.name} ($ci_str)")
+            }
+        }
+
+        if rules.unsupported {
+            unsupported_cards.push(rules.name.clone())
+        }
+        if rules.ai_remove_deck {
+            ai_flagged_cards.push(rules.name.clone())
+        }
+
+        if rules.card_type.is_land() { types[0] += qty }
+        if rules.card_type.is_creature() {
+            types[1] += qty
+            if rules.power <= 2i32 {
+                creatures_power_le_2 += qty
+            }
+        }
+        if rules.card_type.is_instant() { types[2] += qty }
+        if rules.card_type.is_sorcery() { types[3] += qty }
+        if rules.card_type.is_artifact() { types[4] += qty }
+        if rules.card_type.is_enchantment() { types[5] += qty }
+        if rules.card_type.is_planeswalker() { types[6] += qty }
+        if rules.card_type.is_battle() { types[7] += qty }
+
+        if !rules.card_type.is_land() {
+            let cmc: u32 = rules.mana_cost.cmc
+            total_nonland_cmc += cmc.to_u64() * qty.to_u64()
+            nonland_count += qty.to_u64()
+            let bucket: u64 = if cmc >= 6u32 { 6u64 } else { cmc.to_u64() }
+            curve[bucket] += qty
+
+            pips[0] += rules.mana_cost.pip_w * qty
+            pips[1] += rules.mana_cost.pip_u * qty
+            pips[2] += rules.mana_cost.pip_b * qty
+            pips[3] += rules.mana_cost.pip_r * qty
+            pips[4] += rules.mana_cost.pip_g * qty
+            pips[5] += rules.mana_cost.pip_c * qty
+        }
+    }
+
+    if !illegal_cards.is_empty() {
+        let joined = std.text.join(illegal_cards, ", ")
+        errors.push("Format-illegal / banned cards: $joined")
+    }
+    if !color_identity_violations.is_empty() {
+        let joined = std.text.join(color_identity_violations, ", ")
+        errors.push("Color identity violations: $joined")
+    }
+    if !unsupported_cards.is_empty() {
+        let joined = std.text.join(unsupported_cards, ", ")
+        errors.push("Unsupported in Forge rules engine: $joined")
+    }
+    if !ai_flagged_cards.is_empty() {
+        let joined = std.text.join(ai_flagged_cards, ", ")
+        warnings.push("Cards flagged AI:RemoveDeck (AI may play suboptimally): $joined")
+    }
+
+    // Match Java: Math.round((totalNonLandCmc * 100.0) / nonLandCount)
+    let avg_x100: u64 = if nonland_count > 0u64 {
+        (total_nonland_cmc * 100u64 + nonland_count / 2u64) / nonland_count
+    } else {
+        0u64
+    }
+
+    let valid = errors.is_empty()
+    ValidateResult {
+        valid,
+        deck_name: deck.name.clone(),
+        deck_path: deck.path.clone(),
+        format: format_name.clone(),
+        commanders: move cmd_names,
+        color_identity: color_mask_to_str(combined_identity),
+        total_cards,
+        commander_cards: raw_cmd_count,
+        main_cards: raw_main_count,
+        avg_nonland_cmc_x100: avg_x100,
+        creatures_power_le_2,
+        curve,
+        types,
+        pips,
+        missing_cards: move missing_cards,
+        illegal_cards: move illegal_cards,
+        color_identity_violations: move color_identity_violations,
+        unsupported_cards: move unsupported_cards,
+        ai_flagged_cards: move ai_flagged_cards,
+        errors: move errors,
+        warnings: move warnings,
+    }
+}
+
+pub fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte('"')
+    let sb: [u8] = s
+    let i: u64 = 0u64
+    while i < sb.len() {
+        let ch: u8 = sb[i]
+        if ch == '"' { b.push_str("\\\"") }
+        else if ch == '\\' { b.push_str("\\\\") }
+        else if ch == '\n' { b.push_str("\\n") }
+        else if ch == '\r' { b.push_str("\\r") }
+        else if ch == '\t' { b.push_str("\\t") }
+        else { b.push_byte(ch) }
+        i += 1u64
+    }
+    b.push_byte('"')
+}
+
+pub fn push_json_str_array(mut b: std.bytes.Bytes, xs: Vec<str>) {
+    b.push_byte('[')
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 { b.push_str(", ") }
+        push_json_str(mut b, xs[i])
+        i += 1u64
+    }
+    b.push_byte(']')
+}
+
+pub fn format_x100(val_x100: u64) -> str {
+    let whole: u64 = val_x100 / 100u64
+    let frac: u64 = val_x100 % 100u64
+    if frac == 0u64 {
+        return "${whole}.0"
+    }
+    if frac % 10u64 == 0u64 {
+        let d1: u64 = frac / 10u64
+        return "${whole}.${d1}"
+    }
+    if frac < 10u64 {
+        return "${whole}.0${frac}"
+    }
+    "${whole}.${frac}"
+}
+
+pub fn validate_result_to_json(r: ValidateResult) -> str {
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("{\n")
+    b.push_str("  \"ok\": true,\n")
+    let v_str = if r.valid { "true" } else { "false" }
+    b.push_str("  \"valid\": $v_str,\n")
+    b.push_str("  \"deck_name\": "); push_json_str(mut b, r.deck_name); b.push_str(",\n")
+    b.push_str("  \"deck_path\": "); push_json_str(mut b, r.deck_path); b.push_str(",\n")
+    b.push_str("  \"format\": "); push_json_str(mut b, r.format); b.push_str(",\n")
+    b.push_str("  \"commanders\": "); push_json_str_array(mut b, r.commanders); b.push_str(",\n")
+    b.push_str("  \"color_identity\": "); push_json_str(mut b, r.color_identity); b.push_str(",\n")
+    b.push_str("  \"total_cards\": "); b.push_u64(r.total_cards.to_u64()); b.push_str(",\n")
+    b.push_str("  \"commander_cards\": "); b.push_u64(r.commander_cards.to_u64()); b.push_str(",\n")
+    b.push_str("  \"main_cards\": "); b.push_u64(r.main_cards.to_u64()); b.push_str(",\n")
+    let cmc_s = format_x100(r.avg_nonland_cmc_x100)
+    b.push_str("  \"avg_nonland_cmc\": $cmc_s,\n")
+    b.push_str("  \"creatures_power_le_2\": "); b.push_u64(r.creatures_power_le_2.to_u64()); b.push_str(",\n")
+
+    b.push_str("  \"mana_curve\": {\n")
+    b.push_str("    \"0\": "); b.push_u64(r.curve[0].to_u64()); b.push_str(",\n")
+    b.push_str("    \"1\": "); b.push_u64(r.curve[1].to_u64()); b.push_str(",\n")
+    b.push_str("    \"2\": "); b.push_u64(r.curve[2].to_u64()); b.push_str(",\n")
+    b.push_str("    \"3\": "); b.push_u64(r.curve[3].to_u64()); b.push_str(",\n")
+    b.push_str("    \"4\": "); b.push_u64(r.curve[4].to_u64()); b.push_str(",\n")
+    b.push_str("    \"5\": "); b.push_u64(r.curve[5].to_u64()); b.push_str(",\n")
+    b.push_str("    \"6+\": "); b.push_u64(r.curve[6].to_u64()); b.push_str("\n  },\n")
+
+    b.push_str("  \"card_types\": {\n")
+    b.push_str("    \"Land\": "); b.push_u64(r.types[0].to_u64()); b.push_str(",\n")
+    b.push_str("    \"Creature\": "); b.push_u64(r.types[1].to_u64()); b.push_str(",\n")
+    b.push_str("    \"Instant\": "); b.push_u64(r.types[2].to_u64()); b.push_str(",\n")
+    b.push_str("    \"Sorcery\": "); b.push_u64(r.types[3].to_u64()); b.push_str(",\n")
+    b.push_str("    \"Artifact\": "); b.push_u64(r.types[4].to_u64()); b.push_str(",\n")
+    b.push_str("    \"Enchantment\": "); b.push_u64(r.types[5].to_u64()); b.push_str(",\n")
+    b.push_str("    \"Planeswalker\": "); b.push_u64(r.types[6].to_u64()); b.push_str(",\n")
+    b.push_str("    \"Battle\": "); b.push_u64(r.types[7].to_u64()); b.push_str("\n  },\n")
+
+    b.push_str("  \"color_pips\": {\n")
+    b.push_str("    \"W\": "); b.push_u64(r.pips[0].to_u64()); b.push_str(",\n")
+    b.push_str("    \"U\": "); b.push_u64(r.pips[1].to_u64()); b.push_str(",\n")
+    b.push_str("    \"B\": "); b.push_u64(r.pips[2].to_u64()); b.push_str(",\n")
+    b.push_str("    \"R\": "); b.push_u64(r.pips[3].to_u64()); b.push_str(",\n")
+    b.push_str("    \"G\": "); b.push_u64(r.pips[4].to_u64()); b.push_str(",\n")
+    b.push_str("    \"C\": "); b.push_u64(r.pips[5].to_u64()); b.push_str("\n  },\n")
+
+    b.push_str("  \"missing_cards\": "); push_json_str_array(mut b, r.missing_cards); b.push_str(",\n")
+    b.push_str("  \"illegal_cards\": "); push_json_str_array(mut b, r.illegal_cards); b.push_str(",\n")
+    b.push_str("  \"color_identity_violations\": "); push_json_str_array(mut b, r.color_identity_violations); b.push_str(",\n")
+    b.push_str("  \"unsupported_cards\": "); push_json_str_array(mut b, r.unsupported_cards); b.push_str(",\n")
+    b.push_str("  \"ai_flagged_cards\": "); push_json_str_array(mut b, r.ai_flagged_cards); b.push_str(",\n")
+    b.push_str("  \"errors\": "); push_json_str_array(mut b, r.errors); b.push_str(",\n")
+    b.push_str("  \"warnings\": "); push_json_str_array(mut b, r.warnings); b.push_str("\n}\n")
+    b.to_str() ?? ""
+}

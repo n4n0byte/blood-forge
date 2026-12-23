@@ -1,0 +1,110 @@
+{
+  "name": "Extended MTG Rules Equivalence Proof Suite",
+  "scenarios": [
+    {
+      "name": "grave_titan_attack_creates_zombies_and_deals_damage",
+      "description": "Grave Titan attacks on turn 6, triggering its attack ability to create two 2/2 black Zombie tokens and dealing 6 unblocked combat damage.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 201,
+      "state": [
+        "turn=6",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=40",
+        "p1life=40",
+        "p0battlefield=Grave Titan",
+        "p0graveyard=",
+        "p0hand=",
+        "p0library=Swamp;Swamp;Swamp;Swamp;Swamp",
+        "p1battlefield=",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "assertions": {
+        "min_triggers_from": {
+          "Grave Titan": 1
+        },
+        "min_opponent_life_lost": 6,
+        "cards_on_battlefield": ["Grave Titan", "Zombie Token"]
+      }
+    },
+    {
+      "name": "solemn_simulacrum_dies_draws_card_and_blood_artist_drains",
+      "description": "Viscera Seer sacrifices Solemn Simulacrum; Blood Artist drains 1 and Solemn Simulacrum's death trigger draws 1 card from library.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 202,
+      "after_actions": "pass",
+      "state": [
+        "turn=5",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=20",
+        "p1life=20",
+        "p0battlefield=Viscera Seer;Blood Artist;Solemn Simulacrum",
+        "p0graveyard=",
+        "p0hand=",
+        "p0library=Plains;Swamp;Mountain;Plains;Swamp",
+        "p1battlefield=Wall of Denial",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "actions": [
+        { "type": "activate", "card": "Viscera Seer", "sacrifice": "Solemn Simulacrum" }
+      ],
+      "assertions": {
+        "min_sacrifices": 1,
+        "min_triggers_from": {
+          "Blood Artist": 1,
+          "Solemn Simulacrum": 1
+        },
+        "min_opponent_life_lost": 1,
+        "cards_in_graveyard": ["Solemn Simulacrum"]
+      }
+    },
+    {
+      "name": "double_blood_artist_zulaport_drain_chain",
+      "description": "Sacrificing two creatures with Blood Artist + Zulaport Cutthroat drains 4 total and gains 4 life deterministically.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 203,
+      "after_actions": "pass",
+      "state": [
+        "turn=5",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=20",
+        "p1life=20",
+        "p0battlefield=Viscera Seer;Blood Artist;Zulaport Cutthroat;Doomed Traveler;Reassembling Skeleton",
+        "p0graveyard=",
+        "p0hand=",
+        "p0library=Swamp;Swamp;Swamp;Swamp;Swamp",
+        "p1battlefield=Wall of Denial;Wall of Denial",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "actions": [
+        { "type": "activate", "card": "Viscera Seer", "sacrifice": "Doomed Traveler" },
+        { "type": "activate", "card": "Viscera Seer", "sacrifice": "Reassembling Skeleton" }
+      ],
+      "assertions": {
+        "min_sacrifices": 2,
+        "min_triggers_from": {
+          "Blood Artist": 2,
+          "Zulaport Cutthroat": 2,
+          "Doomed Traveler": 1
+        },
+        "min_opponent_life_lost": 4,
+        "min_player_life": 24,
+        "cards_on_battlefield": ["Spirit Token"]
+      }
+    }
+  ]
+}

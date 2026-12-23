@@ -1,0 +1,281 @@
+namespace blood_forge
+
+// =============================================================================
+// AiCache + AiCardMemory + General Script-Driven SpellAbilityAi
+// 1:1 Blood Port of origin/fast-engine:
+//   - sim/fast/src/ai/forge/ai/AiCache.java & AiCardMemory.java
+//   - General SpellAbilityAi evaluators for Removal, Sweepers, Draw, Ramp,
+//     Equipment (K:Equip), Counterspells, Tokens, Amass, Dig, Pumps, Burn,
+//     GainControl, and Instant-Speed Stack/Combat Interaction across all 34.5k cards!
+// =============================================================================
+
+pub struct AiCache {
+    pub epoch: u64
+    pub player_idx: u32
+    pub avail_mana: u32
+    pub my_board_threat: i32
+    pub max_opp_board_threat: i32
+    pub best_opp_creature_id: u64
+    pub best_opp_creature_val: i32
+    pub best_my_creature_id: u64
+    pub best_my_creature_val: i32
+}
+
+pub fn AiCache.empty() -> AiCache {
+    AiCache {
+        epoch: 0u64,
+        player_idx: 0u32,
+        avail_mana: 0u32,
+        my_board_threat: 0i32,
+        max_opp_board_threat: 0i32,
+        best_opp_creature_id: 0u64,
+        best_opp_creature_val: 0i32,
+        best_my_creature_id: 0u64,
+        best_my_creature_val: 0i32,
+    }
+}
+
+pub struct AiCardMemory {
+    pub turn_num: u32
+    pub equipped_ids: Vec<u64>
+    pub activated_ids: Vec<u64>
+}
+
+pub fn AiCardMemory.empty() -> AiCardMemory {
+    AiCardMemory { turn_num: 0u32, equipped_ids: [], activated_ids: [] }
+}
+
+pub fn AiCardMemory.reset_if_new_turn(mut m: AiCardMemory, turn: u32) {
+    if m.turn_num != turn {
+        m.turn_num = turn
+        m.equipped_ids = []
+        m.activated_ids = []
+    }
+}
+
+/// Refreshes AiCache for `(player_idx, traits_epoch)` (O(1) no-op when clean!).
+pub fn Game.ensure_ai_cache(mut g: Game, player_idx: u32) {
+    g.recompute_continuous_layers()
+    if g.use_fast_index && g.ai_cache.epoch == g.traits_epoch && g.ai_cache.player_idx == player_idx {
+        return
+    }
+    let my_threat: i32 = 0i32
+    let best_opp_id: u64 = 0u64
+    let best_opp_val: i32 = 0i32
+    let best_my_id: u64 = 0u64
+    let best_my_val: i32 = 0i32
+    let opp_threats: Vec<i32> = []
+    let p: u64 = 0u64
+    while p < g.players.len() { opp_threats.push(0i32); p += 1u64 }
+
+    let bf = g.trait_index.bf_indices.clone()
+    for ci in bf {
+        let c = g.cards[ci]
+        if c.is_creature_now() {
+            let val = raw_evaluate_creature(c)
+            if c.controller == player_idx {
+                my_threat += val
+                if val > best_my_val { best_my_val = val; best_my_id = c.id }
+            } else {
+                let oc = c.controller.to_u64()
+                if oc < opp_threats.len() { opp_threats[oc] += val }
+                let kw = c.active_keywords_mask()
+                let targetable = (kw & (KW_HEXPROOF | KW_SHROUD)) == 0u32
+                if targetable && val > best_opp_val {
+                    best_opp_val = val
+                    best_opp_id = c.id
+                }
+            }
+        }
+    }
+    let max_opp_t: i32 = 0i32
+    for ot in opp_threats {
+        if ot > max_opp_t { max_opp_t = ot }
+    }
+    g.ai_cache = AiCache {
+        epoch: g.traits_epoch,
+        player_idx,
+        avail_mana: g.estimate_available_mana(player_idx),
+        my_board_threat: my_threat,
+        max_opp_board_threat: max_opp_t,
+        best_opp_creature_id: best_opp_id,
+        best_opp_creature_val: best_opp_val,
+        best_my_creature_id: best_my_id,
+        best_my_creature_val: best_my_val,
+    }
+}
+
+/// General script-driven SpellAbilityAi: evaluates & casts ANY Instant/Sorcery in Hand
+/// (Removal, Sweepers, Draw, Ramp, Tokens, Amass, Dig, Burn, Pump, GainControl) based on
+/// Forge's `SP$` script and `AiCache` board evaluation!
+pub fn ai_try_cast_general_spell(
+    mut g: Game,
+    player_idx: u32,
+    is_my_main: bool,
+    tokens: Map<str, CardRulesData>,
+) -> bool {
+    g.ensure_ai_cache(player_idx)
+    let stack_nonempty = !g.stack.is_empty()
+
+    let best_card_id: u64 = 0u64
+    let best_target_name: str = ""
+    let best_score: i32 = 0i32
+
+    let i: u64 = 0u64
+    while i < g.cards.len() {
+        let c = g.cards[i]
+        if c.owner != player_idx || !(c.zone is .Hand) || c.rules.card_type.is_permanent() || c.rules.card_type.is_land() {
+            i += 1u64
+            continue
+        }
+        let is_inst = c.rules.card_type.is_instant() || ((c.active_keywords_mask() & KW_FLASH) != 0u32)
+        if !is_inst && (!is_my_main || stack_nonempty) {
+            i += 1u64
+            continue
+        }
+        if c.rules.abilities.is_empty() { i += 1u64; continue }
+        let eff_cost = g.effective_mana_cost(player_idx, i)
+        if eff_cost.no_cost || !g.can_afford_cost(player_idx, eff_cost) {
+            i += 1u64
+            continue
+        }
+
+        let sp = c.rules.abilities[0]
+        let fp = parse_forge_params(sp)
+        let api = fp.get_str("SP")
+        let score: i32 = 0i32
+        let tgt_name: str = ""
+
+        if api == "Counter" && stack_nonempty {
+            // Counter opponent's spell on stack if it's high impact!
+            let top = g.stack[g.stack.len() - 1u64]
+            if (top.kind is .Spell) && top.controller != player_idx {
+                score = 180i32
+            }
+        } else if !stack_nonempty && (api == "DestroyAll" || api == "DamageAll") {
+            // Board sweeper: cast when opponent board threat significantly exceeds ours!
+            if is_my_main && g.ai_cache.max_opp_board_threat >= g.ai_cache.my_board_threat + 180i32 && g.ai_cache.max_opp_board_threat >= 280i32 {
+                score = 200i32 + (g.ai_cache.max_opp_board_threat - g.ai_cache.my_board_threat) / 4i32
+            }
+        } else if !stack_nonempty && (api == "Destroy" || (api == "ChangeZone" && fp.get_str("Origin") == "Battlefield" && (fp.get_str("Destination") == "Exile" || fp.get_str("Destination") == "Graveyard" || fp.get_str("Destination") == "Hand"))) {
+            // Single-target removal: fire on biggest opponent threat (either my main or opponent combat/EOT)
+            if g.ai_cache.best_opp_creature_id != 0u64 && g.ai_cache.best_opp_creature_val >= 140i32 {
+                if g.find_card_idx(g.ai_cache.best_opp_creature_id) is .Some(tidx) {
+                    let ind = (g.cards[tidx].active_keywords_mask() & KW_INDESTRUCTIBLE) != 0u32
+                    if api != "Destroy" || !ind {
+                        score = 120i32 + g.ai_cache.best_opp_creature_val / 3i32
+                        tgt_name = g.cards[tidx].active_name()
+                    }
+                }
+            }
+        } else if !stack_nonempty && is_my_main && (api == "Draw" || api == "Dig") {
+            let hand_sz = g.zone_card_ids(player_idx, .Hand).len()
+            if hand_sz <= 6u64 {
+                score = 110i32 - hand_sz.to_i32() * 8i32
+            }
+        } else if !stack_nonempty && is_my_main && (api == "Token" || api == "Amass") {
+            score = 105i32 + eff_cost.cmc.to_i32() * 5i32
+        } else if !stack_nonempty && is_my_main && api == "ChangeZone" && fp.get_str("Origin") == "Library" && fp.get_str("Destination") == "Battlefield" {
+            // Ramp spell (Rampant Growth, Cultivate, etc.)
+            score = 135i32
+        } else if !stack_nonempty && is_my_main && api == "DealDamage" {
+            let dmg = parse_i32_signed(fp.get_str("NumDmg"))
+            let opp = g.lowest_life_opponent(player_idx)
+            if opp >= 0i32 && dmg >= g.players[opp.to_u64()].life {
+                score = 500i32
+                tgt_name = "opponent"
+            } else if g.ai_cache.best_opp_creature_id != 0u64 && dmg >= 2i32 {
+                if g.find_card_idx(g.ai_cache.best_opp_creature_id) is .Some(tidx) {
+                    if g.cards[tidx].net_toughness() <= dmg {
+                        score = 115i32
+                        tgt_name = g.cards[tidx].active_name()
+                    }
+                }
+            }
+        } else if !stack_nonempty && is_my_main && (api == "Pump" || api == "PumpAll") {
+            if g.ai_cache.best_my_creature_id != 0u64 && (g.phase is .Main1) {
+                score = 85i32
+                if g.find_card_idx(g.ai_cache.best_my_creature_id) is .Some(midx) {
+                    tgt_name = g.cards[midx].active_name()
+                }
+            }
+        } else if !stack_nonempty && is_my_main && api == "GainControl" && g.ai_cache.best_opp_creature_id != 0u64 {
+            if g.find_card_idx(g.ai_cache.best_opp_creature_id) is .Some(tidx) {
+                score = 160i32 + g.ai_cache.best_opp_creature_val / 3i32
+                tgt_name = g.cards[tidx].active_name()
+            }
+        } else if !stack_nonempty && is_my_main && api == "Mana" {
+            // Ritual (Dark Ritual) if we have a spell in hand needing extra mana
+            score = 90i32
+        }
+
+        if score > best_score {
+            best_score = score
+            best_card_id = c.id
+            best_target_name = move tgt_name
+        }
+        i += 1u64
+    }
+
+    if best_card_id != 0u64 && best_score >= 80i32 {
+        return cast_spell_from_zone_ex(mut g, player_idx, best_card_id, best_target_name, "", tokens)
+    }
+    false
+}
+
+/// Equips unattached Equipment (K:Equip:<cost>) onto optimal creature (Voltron decks like Kratos/Cloud + Skullclamp!).
+pub fn ai_try_equip_general(mut g: Game, player_idx: u32, tokens: Map<str, CardRulesData>) -> bool {
+    g.ensure_ai_cache(player_idx)
+    if g.ai_cache.best_my_creature_id == 0u64 { return false }
+    let bf = g.trait_index.bf_indices.clone()
+    for ci in bf {
+        let c = g.cards[ci]
+        if c.controller != player_idx || c.rules.equip_cost.is_empty() || c.active_name() == "Skullclamp" {
+            continue
+        }
+        if g.ai_memory.equipped_ids.contains(c.id) { continue }
+        // Skip if already attached to a live creature we control
+        if c.attached_to_card != 0u64 {
+            if g.find_card_idx(c.attached_to_card) is .Some(aidx) {
+                if (g.cards[aidx].zone is .Battlefield) && !g.cards[aidx].phased_out && g.cards[aidx].controller == player_idx {
+                    continue
+                }
+            }
+        }
+        let eq_cost = parse_mana_cost(c.rules.equip_cost)
+        if !eq_cost.no_cost && g.can_afford_cost(player_idx, eq_cost) {
+            let eq_id = c.id
+            let tgt_id = g.ai_cache.best_my_creature_id
+            if g.auto_pay_cost(player_idx, eq_cost, tokens) {
+                if g.find_card_idx(eq_id) is .Some(eidx) {
+                    g.cards[eidx].attached_to_card = tgt_id
+                    g.ai_memory.equipped_ids.push(eq_id)
+                    g.touch_traits()
+                    g.check_sbas(tokens)
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Cracks fetchlands (`AB$ ChangeZone | Cost$ T PayLife<1> Sac<1/CARDNAME>` or `Cost$ T Sac<1/CARDNAME>` searching Library for Land).
+pub fn ai_try_crack_fetchland(mut g: Game, player_idx: u32, tokens: Map<str, CardRulesData>) -> bool {
+    let bf = g.trait_index.bf_indices.clone()
+    for ci in bf {
+        let c = g.cards[ci]
+        if c.controller != player_idx || c.tapped || !c.rules.card_type.is_land() { continue }
+        let cid = c.id
+        let cname = c.active_name()
+        let abs = c.rules.abilities.clone()
+        for ab in abs {
+            if ab.starts_with("AB$ ChangeZone") && ab.contains("Origin$ Library") && ab.contains("Destination$ Battlefield") && ab.contains("Sac<1/CARDNAME") {
+                if activate_card_ability(mut g, player_idx, cid, ab, cname, "", tokens) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}

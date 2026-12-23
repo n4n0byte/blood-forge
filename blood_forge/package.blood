@@ -1,0 +1,4 @@
+Package {
+    name: "blood_forge"
+    entry: "blood_forge.main"
+}

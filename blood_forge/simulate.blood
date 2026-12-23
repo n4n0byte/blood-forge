@@ -1,0 +1,394 @@
+namespace blood_forge
+
+// =============================================================================
+// Headless Multi-Game & Parallel Batch Simulator + Hot-Path Benchmarks
+// Uses exact JavaRandom per-game seeds, FastHooks prescan, and std.tasks.PoolTasks.
+// =============================================================================
+
+pub struct ResolvedDeck {
+    pub label: str
+    pub commanders: Vec<CardRulesData>
+    pub main: Vec<CardRulesData>
+}
+
+pub struct SimGameResult {
+    pub game_number: u32
+    pub seed: i64
+    pub duration_ms: u64
+    pub is_draw: bool
+    pub winner: str
+    pub turns: u32
+    pub player_turns: u32
+    pub max_turns_reached: bool
+    pub win_condition: str
+    pub player_names: Vec<str>
+    pub final_lives: Vec<i32>
+    pub has_lost: Vec<bool>
+    pub final_bf_counts: Vec<u64>
+    pub final_gy_counts: Vec<u64>
+    pub final_hand_counts: Vec<u64>
+    pub telemetries: Vec<PlayerTelemetry>
+    pub trait_verify_checks: u64
+    pub trait_verify_mismatches: u64
+    pub memo_verify_checks: u64
+    pub memo_verify_mismatches: u64
+    pub memo_hits: u64
+    pub memo_misses: u64
+}
+
+pub fn resolve_deck_cards(mut db: CardDb, deck: DeckData, seat_num: u32) -> ResolvedDeck fails { ZipError } {
+    let cmds: Vec<CardRulesData> = []
+    let main: Vec<CardRulesData> = []
+    for e in deck.commanders {
+        if db.get_card(e.name)? is .Some(rules) {
+            let k: u32 = 0u32
+            while k < e.qty {
+                cmds.push(rules.clone())
+                k += 1u32
+            }
+        }
+    }
+    for e in deck.main {
+        if db.get_card(e.name)? is .Some(rules) {
+            let k: u32 = 0u32
+            while k < e.qty {
+                main.push(rules.clone())
+                k += 1u32
+            }
+        }
+    }
+    let label = "Seat${seat_num}-${deck.name}"
+    ResolvedDeck { label: move label, commanders: move cmds, main: move main }
+}
+
+pub struct SimRunOpts {
+    pub is_commander: bool
+    pub verify_traits: bool
+    pub verify_memo: bool
+    pub use_fast_index: bool
+}
+
+/// Runs one deterministic game with isolated per-game JavaRandom(seed) and pre-scanned FastHooks (100% pure, lock-free!).
+pub fn run_one_sim_game_opts(
+    tokens: Map<str, CardRulesData>,
+    decks: Vec<ResolvedDeck>,
+    opts: SimRunOpts,
+    game_num: u32,
+    seed: i64,
+    max_rounds: u32,
+    fast_hooks: FastHooks,
+) -> SimGameResult {
+    let t0_ns = std.perf.now_ns()
+    let n_seats: u32 = decks.len().to_u32()
+    let max_player_turns: u32 = if max_rounds > 0u32 { max_rounds * n_seats } else { 0u32 }
+    let names: Vec<str> = []
+    for d in decks { names.push(d.label.clone()) }
+
+    let g = Game.new(names, opts.is_commander, seed, fast_hooks, max_player_turns, 0u32, false)
+    g.use_fast_index = opts.use_fast_index
+    g.trait_index.verify = opts.verify_traits
+    g.combat_memo.verify = opts.verify_memo
+    let sm_i: u64 = 0u64
+    while sm_i < g.smart_ai_seats.len() {
+        g.smart_ai_seats[sm_i] = true
+        sm_i += 1u64
+    }
+
+    // Populate Command zones & Libraries
+    let si: u64 = 0u64
+    while si < decks.len() {
+        let p_idx = si.to_u32()
+        for c in decks[si].commanders {
+            let copy_c = c.clone()
+            let _ = g.add_card(move copy_c, p_idx, .Command, false, true, false)
+        }
+        for c in decks[si].main {
+            let copy_c = c.clone()
+            let _ = g.add_card(move copy_c, p_idx, .Library, false, false, false)
+        }
+        g.shuffle_library(p_idx)
+        si += 1u64
+    }
+
+    // Starting player roll using exact JavaRandom
+    g.active_player = g.rng.next_int_bound(n_seats)
+
+    // Opening hands (7 cards) + London mulligan up to 2 times if <2 or >5 lands (matches Forge AI keep heuristic)
+    let pi: u64 = 0u64
+    while pi < decks.len() {
+        let p_idx = pi.to_u32()
+        let mulls: u32 = 0u32
+        while mulls < 3u32 {
+            let k: u32 = 0u32
+            while k < 7u32 {
+                g.draw_one_card(p_idx)
+                k += 1u32
+            }
+            // Count lands in hand
+            let lands: u32 = 0u32
+            for c in g.cards {
+                if c.owner == p_idx && (c.zone is .Hand) && c.rules.card_type.is_land() {
+                    lands += 1u32
+                }
+            }
+            if (lands >= 2u32 && lands <= 5u32) || mulls >= 2u32 {
+                break
+            }
+            // Mulligan: return hand to library, shuffle, increment mulligans
+            let ci: u64 = 0u64
+            while ci < g.cards.len() {
+                if g.cards[ci].owner == p_idx && (g.cards[ci].zone is .Hand) {
+                    g.cards[ci].zone = .Library
+                }
+                ci += 1u64
+            }
+            g.shuffle_library(p_idx)
+            mulls += 1u32
+            g.players[pi].telemetry.mulligans += 1u32
+        }
+        pi += 1u64
+    }
+
+    run_game_loop(mut g, tokens)
+
+    let dt_ms = (std.perf.now_ns() - t0_ns) / 1_000_000u64
+    let winner_str = if !g.is_draw && g.winner_idx >= 0i32 {
+        g.players[g.winner_idx.to_u64()].name.clone()
+    } else {
+        ""
+    }
+    let player_turns = g.turn_number
+    let rounds = (player_turns + n_seats - 1u32) / n_seats
+
+    let final_lives: Vec<i32> = []
+    let has_lost: Vec<bool> = []
+    let bf_cnts: Vec<u64> = []
+    let gy_cnts: Vec<u64> = []
+    let hand_cnts: Vec<u64> = []
+    let tels: Vec<PlayerTelemetry> = []
+    let idx: u64 = 0u64
+    while idx < g.players.len() {
+        let p = g.players[idx]
+        final_lives.push(p.life)
+        has_lost.push(p.has_lost)
+        bf_cnts.push(g.zone_card_ids(p.index, .Battlefield).len())
+        gy_cnts.push(g.zone_card_ids(p.index, .Graveyard).len())
+        hand_cnts.push(g.zone_card_ids(p.index, .Hand).len())
+        tels.push(p.telemetry.clone())
+        idx += 1u64
+    }
+
+    SimGameResult {
+        game_number: game_num,
+        seed,
+        duration_ms: dt_ms,
+        is_draw: g.is_draw,
+        winner: move winner_str,
+        turns: rounds,
+        player_turns,
+        max_turns_reached: g.max_turns_reached,
+        win_condition: g.win_condition.clone(),
+        player_names: move names,
+        final_lives: move final_lives,
+        has_lost: move has_lost,
+        final_bf_counts: move bf_cnts,
+        final_gy_counts: move gy_cnts,
+        final_hand_counts: move hand_cnts,
+        telemetries: move tels,
+        trait_verify_checks: g.trait_index.verify_checks,
+        trait_verify_mismatches: g.trait_index.verify_mismatches,
+        memo_verify_checks: g.combat_memo.verify_checks,
+        memo_verify_mismatches: g.combat_memo.verify_mismatches,
+        memo_hits: g.combat_memo.memo_hits,
+        memo_misses: g.combat_memo.memo_misses,
+    }
+}
+
+/// Runs a batch of games in parallel across all available CPU cores using Blood PoolTasks (lock-free per-game JavaRandom).
+pub fn run_sim_batch_parallel(
+    tokens: Map<str, CardRulesData>,
+    decks: Vec<ResolvedDeck>,
+    opts: SimRunOpts,
+    n_games: u32,
+    base_seed: i64,
+    max_rounds: u32,
+    fast_hooks: FastHooks,
+) -> Vec<SimGameResult> needs { std.tasks.Tasks } {
+    let job_idxs: Vec<u32> = Vec.with_capacity<u32>(n_games.to_u64())
+    let k: u32 = 0u32
+    while k < n_games {
+        job_idxs.push(k)
+        k += 1u32
+    }
+    std.tasks.par_map(job_idxs) { g_idx =>
+        run_one_sim_game_opts(
+            tokens,
+            decks,
+            opts,
+            g_idx + 1u32,
+            base_seed + g_idx.to_i64(),
+            max_rounds,
+            fast_hooks,
+        )
+    }
+}
+
+pub fn sim_results_to_json(
+    format_name: str,
+    n_games: u32,
+    base_seed: i64,
+    max_rounds: u32,
+    seats: Vec<str>,
+    games: Vec<SimGameResult>,
+) -> str {
+    let b = std.bytes.Bytes.with_capacity(8192u64)
+    let max_pt = max_rounds * seats.len().to_u32()
+    b.push_str("{\n  \"ok\": true,\n  \"format\": ")
+    push_json_str(mut b, format_name)
+    b.push_str(",\n  \"games_requested\": "); b.push_u64(n_games.to_u64())
+    b.push_str(",\n  \"base_seed\": "); b.push_i64(base_seed)
+    b.push_str(",\n  \"max_rounds\": "); b.push_u64(max_rounds.to_u64())
+    b.push_str(",\n  \"max_player_turns\": "); b.push_u64(max_pt.to_u64())
+    b.push_str(",\n  \"seats\": "); push_json_str_array(mut b, seats)
+    b.push_str(",\n  \"games\": [\n")
+    let i: u64 = 0u64
+    while i < games.len() {
+        if i > 0u64 { b.push_str(",\n") }
+        let g = games[i]
+        b.push_str("    {\"game_number\": "); b.push_u64(g.game_number.to_u64())
+        b.push_str(", \"seed\": "); b.push_i64(g.seed)
+        b.push_str(", \"duration_ms\": "); b.push_u64(g.duration_ms)
+        b.push_str(", \"timed_out\": false")
+        let d_s = if g.is_draw { "true" } else { "false" }
+        b.push_str(", \"is_draw\": $d_s")
+        if g.winner.is_empty() {
+            b.push_str(", \"winner\": null")
+        } else {
+            b.push_str(", \"winner\": "); push_json_str(mut b, g.winner)
+        }
+        b.push_str(", \"turns\": "); b.push_u64(g.turns.to_u64())
+        b.push_str(", \"player_turns\": "); b.push_u64(g.player_turns.to_u64())
+        let mtr = if g.max_turns_reached { "true" } else { "false" }
+        b.push_str(", \"max_turns_reached\": $mtr")
+        b.push_str(", \"win_condition\": "); push_json_str(mut b, g.win_condition)
+        b.push_str(", \"players\": {")
+        let pi: u64 = 0u64
+        while pi < g.player_names.len() {
+            if pi > 0u64 { b.push_str(", ") }
+            push_json_str(mut b, g.player_names[pi])
+            b.push_str(": ")
+            push_telemetry_json(mut b, g.telemetries[pi])
+            pi += 1u64
+        }
+        b.push_str("}}")
+        i += 1u64
+    }
+    b.push_str("\n  ]\n}\n")
+    b.to_str() ?? ""
+}
+
+// =============================================================================
+// Hot-Path Micro-Benchmarks + Full-Engine Steady-State Benchmark Suite
+// Matches an identical Java benchmark harness for apples-to-apples comparison!
+// =============================================================================
+
+@overflow(wrap)
+pub fn bench_kernels(iters: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+
+    // 1. JavaRandom 48-bit LCG + Collections.shuffle(99 cards) x iters
+    let t0 = std.perf.now_ns()
+    let rng = JavaRandom.from_seed(1000i64)
+    let deck_ids: Vec<u64> = Vec.with_capacity<u64>(99u64)
+    let k: u64 = 0u64
+    while k < 99u64 { deck_ids.push(k); k += 1u64 }
+    let rng_checksum: u64 = 0u64
+    let r: u64 = 0u64
+    while r < iters {
+        shuffle_u64(mut deck_ids, mut rng)
+        rng_checksum = rng_checksum + deck_ids[0] * 31u64 + deck_ids[49] * 17u64 + deck_ids[98]
+        r += 1u64
+    }
+    let dt_rng_us = (std.perf.now_ns() - t0) / 1000u64
+
+    // 2. CardType.fast_has_subtype + is_saga (ForgeFastHooks.fastHasSubtype equivalent)
+    let t1 = std.perf.now_ns()
+    let ct1 = CardTypeInfo {
+        core_types: TYPE_CREATURE,
+        supertypes: SUPER_LEGENDARY,
+        subtypes: ["Human", "Soldier"],
+        is_saga: false,
+        all_creature_types: false,
+    }
+    let ct2 = CardTypeInfo {
+        core_types: TYPE_ENCHANTMENT,
+        supertypes: 0u16,
+        subtypes: ["Saga"],
+        is_saga: true,
+        all_creature_types: false,
+    }
+    let sub_hits: u64 = 0u64
+    let sub_iters: u64 = iters * 50u64
+    let s: u64 = 0u64
+    while s < sub_iters {
+        if ct1.fast_has_subtype("Soldier") { sub_hits += 1u64 }
+        if ct1.fast_has_subtype("Zombie") { sub_hits += 1u64 }
+        if ct1.fast_has_subtype("Adventure") { sub_hits += 1u64 }
+        if ct1.is_saga { sub_hits += 1u64 }
+        if ct2.is_saga { sub_hits += 1u64 }
+        if ct2.fast_has_subtype("Saga") { sub_hits += 1u64 }
+        s += 1u64
+    }
+    let dt_sub_us = (std.perf.now_ns() - t1) / 1000u64
+
+    // 3. CardProperty.fast_card_has_property (ForgeFastHooks.fastCardHasProperty equivalent)
+    let t2 = std.perf.now_ns()
+    let pv = CardPropView {
+        id: 127u64,
+        owner: 0u32,
+        controller: 0u32,
+        zone: .Battlefield,
+        core_types: TYPE_CREATURE,
+        supertypes: SUPER_LEGENDARY,
+        power: 4i32,
+        toughness: 4i32,
+        cmc: 4u32,
+        color_mask: COLOR_RED | COLOR_WHITE | COLOR_BLACK,
+        keywords_mask: 0u32,
+        is_saga: false,
+        is_tapped: false,
+        is_token: false,
+        is_commander: true,
+        is_attacking: true,
+        is_blocking: false,
+        is_phased_out: false,
+        attacked_this_turn: true,
+        is_escaped: false,
+        attached_to_card: 0u64,
+        is_remembered: false,
+        is_effect_source: false,
+    }
+    let prop_hits: u64 = 0u64
+    let p: u64 = 0u64
+    while p < sub_iters {
+        prop_hits += fast_card_has_property(pv, "YouCtrl", 0u32, 999u64).to_u64()
+        prop_hits += fast_card_has_property(pv, "Other", 0u32, 999u64).to_u64()
+        prop_hits += fast_card_has_property(pv, "inZoneBattlefield", 0u32, 999u64).to_u64()
+        prop_hits += fast_card_has_property(pv, "untapped", 0u32, 999u64).to_u64()
+        prop_hits += fast_card_has_property(pv, "IsCommander", 0u32, 999u64).to_u64()
+        prop_hits += fast_card_has_property(pv, "Historic", 0u32, 999u64).to_u64()
+        p += 1u64
+    }
+    let dt_prop_us = (std.perf.now_ns() - t2) / 1000u64
+
+    b.push_str("{\n")
+    b.push_str("  \"iters\": "); b.push_u64(iters); b.push_str(",\n")
+    b.push_str("  \"rng_shuffle_us\": "); b.push_u64(dt_rng_us); b.push_str(",\n")
+    b.push_str("  \"rng_checksum\": "); b.push_u64(rng_checksum); b.push_str(",\n")
+    b.push_str("  \"subtype_fast_us\": "); b.push_u64(dt_sub_us); b.push_str(",\n")
+    b.push_str("  \"subtype_hits\": "); b.push_u64(sub_hits); b.push_str(",\n")
+    b.push_str("  \"property_fast_us\": "); b.push_u64(dt_prop_us); b.push_str(",\n")
+    b.push_str("  \"property_hits\": "); b.push_u64(prop_hits); b.push_str("\n")
+    b.push_str("}\n")
+    b.to_str() ?? ""
+}

@@ -1,0 +1,84 @@
+namespace blood_forge
+
+/// Exact 48-bit LCG matching java.util.Random (per-game isolated, lock-free, equivalent to MyRandom.java).
+@derive(Copy, Eq)
+pub struct JavaRandom {
+    pub seed: u64
+}
+
+const RNG_MULT: u64 = 0x5DEECE66Du64
+const RNG_ADD: u64 = 0xBu64
+const RNG_MASK: u64 = 0x0000_FFFF_FFFF_FFFFu64
+
+pub fn JavaRandom.from_seed(seed: i64) -> JavaRandom {
+    let s: u64 = (seed.to_u64() ^ RNG_MULT) & RNG_MASK
+    JavaRandom { seed: s }
+}
+
+@overflow(wrap)
+pub fn JavaRandom.next(mut rng: JavaRandom, bits: u32) -> u32 {
+    let next_seed: u64 = (rng.seed * RNG_MULT + RNG_ADD) & RNG_MASK
+    rng.seed = next_seed
+    let shift: u64 = (48u32 - bits).to_u64()
+    (next_seed >> shift).to_u32()
+}
+
+pub fn JavaRandom.next_int(mut rng: JavaRandom) -> i32 {
+    rng.next(32u32).to_i32()
+}
+
+/// Exact match for java.util.Random.nextInt(int bound).
+@overflow(wrap)
+pub fn JavaRandom.next_int_bound(mut rng: JavaRandom, bound: u32) -> u32 {
+    if bound <= 1u32 { return 0u32 }
+    // Power of two fast path: (int)((bound * (long)next(31)) >> 31)
+    if (bound & (bound - 1u32)) == 0u32 {
+        let r: u64 = rng.next(31u32).to_u64()
+        return ((bound.to_u64() * r) >> 31u64).to_u32()
+    }
+    loop {
+        let bits: i32 = rng.next(31u32).to_i32()
+        let b: i32 = bound.to_i32()
+        let val: i32 = bits % b
+        if bits - val + (b - 1i32) >= 0i32 {
+            return val.to_u32()
+        }
+    }
+}
+
+pub fn JavaRandom.next_bool(mut rng: JavaRandom) -> bool {
+    rng.next(1u32) != 0u32
+}
+
+pub fn JavaRandom.percent_true(mut rng: JavaRandom, percent: u32) -> bool {
+    percent > rng.next_int_bound(100u32)
+}
+
+/// Exact match for java.util.Collections.shuffle(List, Random).
+/// Walks i from len down to 2, swapping idx (i-1) with rng.nextInt(i).
+pub fn shuffle_u64(mut xs: Vec<u64>, mut rng: JavaRandom) {
+    let n: u64 = xs.len()
+    if n <= 1u64 { return }
+    let i: u64 = n
+    while i > 1u64 {
+        let j: u64 = rng.next_int_bound(i.to_u32()).to_u64()
+        let last: u64 = i - 1u64
+        if j != last {
+            let tmp: u64 = xs[last]
+            xs[last] = xs[j]
+            xs[j] = tmp
+        }
+        i -= 1u64
+    }
+}
+
+test "JavaRandom matches JDK java.util.Random(42) stream" {
+    let rng = JavaRandom.from_seed(42i64)
+    // Verified exact values from OpenJDK java.util.Random(42):
+    // nextInt(100) => 30, 63, 48, 84, 70
+    assert rng.next_int_bound(100u32) == 30u32
+    assert rng.next_int_bound(100u32) == 63u32
+    assert rng.next_int_bound(100u32) == 48u32
+    assert rng.next_int_bound(100u32) == 84u32
+    assert rng.next_int_bound(100u32) == 70u32
+}

@@ -1,0 +1,1254 @@
+namespace blood_forge
+
+// =============================================================================
+// ScriptedPlayerController, Full Inline Forge AI & AristocratsAiController Port
+// Mirrors MtgForgeHarness.ScriptedPlayerController, AristocratsAiController.java,
+// and OptimizeForgeClasses.patchAiController (zero thread-spawn per decision!).
+// =============================================================================
+
+/// Priority score for sacrificing a permanent (lower = sacrifice first, matching AristocratsAiController).
+pub fn ai_sacrifice_priority(c: CardInst) -> i64 {
+    let nm = c.active_name()
+    if c.is_token { return 1i64 }
+    if nm == "Gravecrawler" || nm == "Forsaken Miner" || nm == "Bloodghast" || nm == "Reassembling Skeleton" {
+        return 5i64
+    }
+    if nm == "Stitcher's Supplier" || nm == "Doomed Traveler" || nm == "Accursed Marauder" || nm == "Plaguecrafter" {
+        return 10i64
+    }
+    if nm == "Caesar, Legion's Emperor" || nm == "Warren Soultrader" || nm == "Phyrexian Altar"
+        || nm == "Blood Artist" || nm == "Zulaport Cutthroat" || nm == "Marionette Apprentice"
+        || nm == "Sephiroth, Fabled SOLDIER" || nm == "Sephiroth, One-Winged Angel"
+        || nm == "Mayhem Devil" || nm == "Teysa Karlov" || nm == "Pitiless Plunderer"
+        || nm == "Mirkwood Bats" || nm == "Karmic Guide" || nm == "Reveillark"
+        || nm == "Carmen, Cruel Skymarcher" || nm == "Zurgo Stormrender"
+        || nm == "Bloodthirsty Conqueror" || nm == "Enduring Tenacity"
+        || nm == "Mikaeus, the Unhallowed" || nm == "Elspeth, Storm Slayer"
+    {
+        return 500i64 + c.rules.mana_cost.cmc.to_i64() * 10i64
+    }
+    100i64 + c.rules.mana_cost.cmc.to_i64() * 10i64 + c.net_power().to_i64()
+}
+
+/// Picks optimal library search targets (Demonic Tutor, Diabolic Intent, Buried Alive, Lively Dirge, Solemn Simulacrum).
+pub fn ai_pick_library_targets(
+    g: Game,
+    player_idx: u32,
+    source_name: str,
+    dest: ZoneKind,
+    matches: Vec<u64>,
+    max_pick: u32,
+) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if matches.is_empty() || max_pick == 0u32 { return move out }
+    let used: Vec<bool> = []
+    let u: u64 = 0u64
+    while u < matches.len() { used.push(false); u += 1u64 }
+
+    let priority_names: Vec<str> = if source_name == "Buried Alive" || (source_name == "Lively Dirge" && (dest is .Graveyard)) {
+        ["Gravecrawler", "Forsaken Miner", "Bloodghast", "Karmic Guide", "Reveillark", "Warren Soultrader", "Blood Artist", "Gray Merchant of Asphodel"]
+    } else if source_name == "Demonic Tutor" || source_name == "Diabolic Intent" {
+        ["Warren Soultrader", "Phyrexian Altar", "Blood Artist", "Zulaport Cutthroat", "Gravecrawler", "Forsaken Miner", "Victimize", "Reanimate", "Skullclamp"]
+    } else {
+        ["Plains", "Swamp", "Mountain"]
+    }
+
+    for pname in priority_names {
+        if out.len() >= max_pick.to_u64() { break }
+        let i: u64 = 0u64
+        while i < matches.len() {
+            if !used[i] {
+                if g.find_card_idx(matches[i]) is .Some(ci) {
+                    if g.cards[ci].active_name() == pname {
+                        used[i] = true
+                        out.push(matches[i])
+                        break
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+    while out.len() < max_pick.to_u64() {
+        let best_i: i64 = -1i64
+        let best_sc: i64 = -1000i64
+        let i: u64 = 0u64
+        while i < matches.len() {
+            if !used[i] {
+                if g.find_card_idx(matches[i]) is .Some(ci) {
+                    let sc = g.cards[ci].rules.mana_cost.cmc.to_i64() * 10i64 + g.cards[ci].net_power().to_i64()
+                    if sc > best_sc { best_sc = sc; best_i = i.to_i64() }
+                }
+            }
+            i += 1u64
+        }
+        if best_i < 0i64 { break }
+        let bi = best_i.to_u64()
+        used[bi] = true
+        out.push(matches[bi])
+    }
+    let _ = player_idx
+    move out
+}
+
+/// Plays one land from hand if allowed (once per turn during active player's main phase with empty stack).
+pub fn ai_try_play_land(mut g: Game, player_idx: u32, tokens: Map<str, CardRulesData>) -> bool {
+    let pi = player_idx.to_u64()
+    if g.players[pi].lands_played_this_turn >= 1u32 { return false }
+    if !g.stack.is_empty() { return false }
+    if !(g.phase is .Main1) && !(g.phase is .Main2) { return false }
+    if g.active_player != player_idx { return false }
+
+    let best_idx: i64 = -1i64
+    let best_score: i64 = -100i64
+    let i: u64 = 0u64
+    while i < g.cards.len() {
+        let c = g.cards[i]
+        if c.owner == player_idx && (c.zone is .Hand) && c.rules.card_type.is_land() {
+            let prod = card_mana_production(c)
+            let sc: i64 = if (prod & 31u8) != 0u8 { 20i64 } else { 10i64 }
+            if sc > best_score {
+                best_score = sc
+                best_idx = i.to_i64()
+            }
+        }
+        i += 1u64
+    }
+    if best_idx < 0i64 { return false }
+    let bi = best_idx.to_u64()
+    let lid = g.cards[bi].id
+    let lname = g.cards[bi].active_name()
+    g.players[pi].lands_played_this_turn += 1u32
+    g.move_card_zone(lid, .Battlefield, false, false, tokens)
+
+    if g.tracking_active {
+        let rt = g.round_turn()
+        g.players[pi].telemetry.lands_played += 1u32
+        if rt <= 3u32 { g.players[pi].telemetry.lands_by_turn_3 += 1u32 }
+        if rt <= 5u32 { g.players[pi].telemetry.lands_by_turn_5 += 1u32 }
+        if rt <= 7u32 { g.players[pi].telemetry.lands_by_turn_7 += 1u32 }
+        let pname = g.players[pi].name.clone()
+        g.trace("LandPlayed: $pname -> $lname")
+    }
+    true
+}
+
+/// Executes a scripted priority action for p0 (if active), otherwise falls back to inline AI.
+pub fn run_priority_step(mut g: Game, player_idx: u32, tokens: Map<str, CardRulesData>) -> bool {
+    if g.game_over { return false }
+    g.recompute_continuous_layers()
+
+    if player_idx == 0u32 && g.script.active && !g.script.actions.is_empty() {
+        if g.script.cursor >= g.script.actions.len() {
+            if ascii_eq_ignore_case(g.script.after_actions, "pass") {
+                return false
+            }
+            return ai_choose_and_play(mut g, player_idx, tokens)
+        }
+        let next_act = g.script.actions[g.script.cursor].clone()
+        if !next_act.allow_nonempty_stack && !g.stack.is_empty() {
+            return false
+        }
+        if next_act.action_type == "pass" {
+            g.script.cursor += 1u64
+            return false
+        }
+        if try_execute_script_action(mut g, player_idx, next_act, tokens) {
+            g.script.cursor += 1u64
+            return true
+        }
+        return false
+    }
+
+    ai_choose_and_play(mut g, player_idx, tokens)
+}
+
+/// Activates an ability on `card_id` (from BF or Graveyard), paying full CostSpec
+/// (mana + PayLife + T + SubCounter + AddCounter + Sac) and pushing onto stack.
+pub fn activate_card_ability(
+    mut g: Game,
+    player_idx: u32,
+    card_id: u64,
+    ab_script: str,
+    pref_sac: str,
+    pref_target: str,
+    tokens: Map<str, CardRulesData>,
+) -> bool {
+    let .Some(cidx) = g.find_card_idx(card_id) else { return false }
+    let fp = parse_forge_params(ab_script)
+    let act_zone_s = fp.get_str("ActivationZone")
+    let expected_zone: ZoneKind = if act_zone_s == "Graveyard" { .Graveyard } else { .Battlefield }
+    if g.cards[cidx].zone != expected_zone || g.cards[cidx].phased_out { return false }
+    if (expected_zone is .Battlefield) && g.cards[cidx].controller != player_idx { return false }
+    if (expected_zone is .Graveyard) && g.cards[cidx].owner != player_idx { return false }
+
+    // Planeswalker loyalty sorcery-speed & once-per-turn guard
+    let is_pw_ab = fp.get_str("Planeswalker") == "True"
+    if is_pw_ab {
+        if g.active_player != player_idx || !g.stack.is_empty() || g.cards[cidx].loyalty_activated_this_turn { return false }
+        if !(g.phase is .Main1) && !(g.phase is .Main2) { return false }
+    }
+
+    let cost_s = fp.get_str("Cost")
+    let cs = parse_cost_spec(cost_s)
+
+    // 1. Validate costs before paying anything
+    if cs.requires_tap && g.cards[cidx].tapped { return false }
+    if cs.pay_life > 0i32 && g.players[player_idx.to_u64()].life <= cs.pay_life { return false }
+    if cs.has_sub_counter {
+        let have_c = if cs.sub_counter_type == "P1P1" { g.cards[cidx].p1p1_counters }
+            else if cs.sub_counter_type == "LOYALTY" { g.cards[cidx].loyalty_counters }
+            else { 0i32 }
+        if have_c < cs.sub_counter_num { return false }
+    }
+    if !cs.mana.no_cost && cs.mana.cmc > 0u32 {
+        if !g.can_afford_cost(player_idx, cs.mana) { return false }
+    }
+
+    let sac_id: u64 = 0u64
+    if cs.has_sac {
+        sac_id = find_sacrifice_target_valid(g, player_idx, pref_sac, cs.sac_valid, card_id)
+        if sac_id == 0u64 { return false }
+    }
+
+    // 2. Validate & select target (if ValidTgts$ present)
+    let valid_tgts = fp.get_str("ValidTgts")
+    let origin_s = fp.get_str("Origin")
+    let target_card_ids: Vec<u64> = []
+    let target_player: i32 = -1i32
+    let target_zone: ZoneKind = if origin_s == "Graveyard" { .Graveyard } else { .Battlefield }
+    let committed_crime: bool = false
+
+    if !valid_tgts.is_empty() {
+        if ascii_eq_ignore_case(pref_target, "opponent") || valid_tgts == "Opponent" || valid_tgts == "Player" {
+            let opp = g.lowest_life_opponent(player_idx)
+            if opp < 0i32 { return false }
+            target_player = opp
+            if opp.to_u32() != player_idx { committed_crime = true }
+        } else if !pref_target.is_empty() {
+            let found_tid: u64 = 0u64
+            for cand in g.cards {
+                if cand.zone == target_zone && !cand.phased_out && ascii_eq_ignore_case(cand.active_name(), pref_target) {
+                    if valid_tgts == "Any" || card_matches_valid_expr_full(cand.prop_view(false), cand.active_card_type(), cand.active_name(), valid_tgts, player_idx, card_id, 0u64, 0i32) {
+                        found_tid = cand.id
+                        if (cand.zone is .Battlefield) && cand.controller != player_idx { committed_crime = true }
+                        if (cand.zone is .Graveyard) && cand.owner != player_idx { committed_crime = true }
+                        break
+                    }
+                }
+            }
+            if found_tid == 0u64 { return false }
+            target_card_ids.push(found_tid)
+        } else if valid_tgts == "Any" {
+            let opp = g.lowest_life_opponent(player_idx)
+            if opp < 0i32 { return false }
+            target_player = opp
+            if opp.to_u32() != player_idx { committed_crime = true }
+        } else {
+            // Auto-pick best legal target
+            let found_tid: u64 = 0u64
+            for cand in g.cards {
+                if cand.zone == target_zone && !cand.phased_out {
+                    if card_matches_valid_expr_full(cand.prop_view(false), cand.active_card_type(), cand.active_name(), valid_tgts, player_idx, card_id, 0u64, 0i32) {
+                        found_tid = cand.id
+                        if (cand.zone is .Battlefield) && cand.controller != player_idx { committed_crime = true }
+                        if (cand.zone is .Graveyard) && cand.owner != player_idx { committed_crime = true }
+                        break
+                    }
+                }
+            }
+            if found_tid == 0u64 { return false }
+            target_card_ids.push(found_tid)
+        }
+    }
+
+    // 3. Pay costs!
+    if !cs.mana.no_cost && cs.mana.cmc > 0u32 {
+        if !g.auto_pay_cost(player_idx, cs.mana, tokens) { return false }
+    }
+    if cs.requires_tap {
+        if g.find_card_idx(card_id) is .Some(ci2) { g.cards[ci2].tapped = true }
+    }
+    if is_pw_ab {
+        if g.find_card_idx(card_id) is .Some(ci2) { g.cards[ci2].loyalty_activated_this_turn = true }
+    }
+    if cs.pay_life > 0i32 {
+        g.change_life(player_idx, -cs.pay_life)
+    }
+    if cs.has_sub_counter {
+        if g.find_card_idx(card_id) is .Some(ci2) {
+            if cs.sub_counter_type == "P1P1" { g.cards[ci2].p1p1_counters -= cs.sub_counter_num }
+            else if cs.sub_counter_type == "LOYALTY" { g.cards[ci2].loyalty_counters -= cs.sub_counter_num }
+            g.touch_traits()
+        }
+    }
+    if cs.has_add_counter && cs.add_counter_num > 0i32 {
+        g.add_counters(card_id, cs.add_counter_type, cs.add_counter_num, false)
+    }
+
+    let cname = if g.find_card_idx(card_id) is .Some(ci3) { g.cards[ci3].active_name() } else { "" }
+    let desc_s = fp.get_str("SpellDescription")
+    let stack_before = g.stack.len()
+    if sac_id != 0u64 {
+        g.sacrifice_card(sac_id, tokens)
+    }
+    let new_trigs = g.stack.len() - stack_before
+    let sid = g.next_stack_id
+    g.next_stack_id += 1u64
+    let pname = g.players[player_idx.to_u64()].name.clone()
+    let ab_desc = "$cname ($card_id) - $pname $desc_s"
+    let new_item = StackItem {
+        id: sid,
+        kind: .Activated,
+        source_card_id: card_id,
+        source_name: cname.clone(),
+        controller: player_idx,
+        description: ab_desc.clone(),
+        ability_script: ab_script.clone(),
+        target_card_ids: move target_card_ids,
+        target_player,
+        target_zone,
+        triggered_card_id: 0u64,
+        triggered_card_controller: player_idx,
+        triggered_card_was_attacking: false,
+        triggered_defending_player: -1i32,
+        trigger_life_amount: 0i32,
+        delayed_remembered_ids: [],
+        require_source_on_bf: false,
+        is_optional: false,
+        is_commander: false,
+        x_paid: 0i32,
+    }
+    if g.tracking_active {
+        let pi = player_idx.to_u64()
+        g.players[pi].telemetry.abilities_activated += 1u32
+        let tdesc = trim_trace(ab_desc, 90u64)
+        insert_activate_trace_before_triggers(mut g, "[T${g.turn_number}] Activate: $pname -> $cname ($tdesc)", new_trigs)
+    }
+    // Activated ability goes onto stack BELOW triggers fired by its sacrifice cost (MTG CR 601.2 / 603.3)
+    let saved_trigs: Vec<StackItem> = []
+    let k: u64 = stack_before
+    while k < g.stack.len() {
+        saved_trigs.push(g.stack[k].clone())
+        k += 1u64
+    }
+    g.stack.truncate(stack_before)
+    g.stack.push(move new_item)
+    for st in move saved_trigs { g.stack.push(move st) }
+
+    g.check_spell_cast_triggers(card_id, player_idx)
+    if committed_crime {
+        g.check_commit_crime_triggers(player_idx)
+    }
+    true
+}
+
+priv fn try_execute_script_action(
+    mut g: Game,
+    player_idx: u32,
+    act: ScriptAction,
+    tokens: Map<str, CardRulesData>,
+) -> bool {
+    if act.action_type == "activate" {
+        let i: u64 = 0u64
+        while i < g.cards.len() {
+            let c = g.cards[i]
+            let zone_ok = ((c.zone is .Battlefield) && c.controller == player_idx && !c.phased_out)
+                || ((c.zone is .Graveyard) && c.owner == player_idx)
+            if zone_ok && ascii_eq_ignore_case(c.active_name(), act.card) {
+                let cid = c.id
+                let abs = if c.transformed && c.rules.has_alt_face {
+                    c.rules.alt_abilities.clone()
+                } else {
+                    c.rules.abilities.clone()
+                }
+                for ab in abs {
+                    if ab.starts_with("AB$ Mana") { continue }
+                    let fp = parse_forge_params(ab)
+                    let desc_s = fp.get_str("SpellDescription")
+                    if !act.ability_contains.is_empty() && !ascii_contains_ignore_case(desc_s, act.ability_contains) {
+                        continue
+                    }
+                    if activate_card_ability(mut g, player_idx, cid, ab, act.sacrifice, act.target, tokens) {
+                        return true
+                    }
+                }
+            }
+            i += 1u64
+        }
+    } else if act.action_type == "cast" {
+        let i: u64 = 0u64
+        while i < g.cards.len() {
+            let match_card = g.cards[i].owner == player_idx
+                && ((g.cards[i].zone is .Hand) || (g.cards[i].zone is .Graveyard) || (g.cards[i].zone is .Command))
+                && ascii_eq_ignore_case(g.cards[i].active_name(), act.card)
+            if match_card {
+                let cid = g.cards[i].id
+                if cast_spell_from_zone_ex(mut g, player_idx, cid, act.target, act.sacrifice, tokens) {
+                    return true
+                }
+            }
+            i += 1u64
+        }
+    }
+    false
+}
+
+priv fn insert_activate_trace_before_triggers(mut g: Game, line: str, trig_count: u64) {
+    if !g.record_trace || g.event_trace.len() >= 400u64 { return }
+    let n = g.event_trace.len()
+    let ins_at: u64 = if n >= trig_count { n - trig_count } else { n }
+    g.event_trace.push("")
+    let k: u64 = n
+    while k > ins_at {
+        g.event_trace[k] = g.event_trace[k - 1u64].clone()
+        k -= 1u64
+    }
+    g.event_trace[ins_at] = line.clone()
+}
+
+priv fn find_sacrifice_target_valid(g: Game, player_idx: u32, pref_name: str, sac_valid: str, outlet_id: u64) -> u64 {
+    if !pref_name.is_empty() {
+        for c in g.cards {
+            if c.controller == player_idx && (c.zone is .Battlefield) && !c.phased_out
+                && ascii_eq_ignore_case(c.active_name(), pref_name)
+            {
+                let ok = if sac_valid.is_empty() { true }
+                    else { card_matches_valid_expr_full(c.prop_view(false), c.active_card_type(), c.active_name(), sac_valid, player_idx, outlet_id, 0u64, 0i32) }
+                if ok { return c.id }
+            }
+        }
+    }
+    let best_id: u64 = 0u64
+    let best_sc: i64 = 1_000_000i64
+    for c in g.cards {
+        if c.controller == player_idx && (c.zone is .Battlefield) && !c.phased_out {
+            let ok = if sac_valid.is_empty() {
+                c.is_creature_now() && c.id != outlet_id
+            } else {
+                card_matches_valid_expr_full(c.prop_view(false), c.active_card_type(), c.active_name(), sac_valid, player_idx, outlet_id, 0u64, 0i32)
+            }
+            if ok {
+                let sc = ai_sacrifice_priority(c)
+                if sc < best_sc { best_sc = sc; best_id = c.id }
+            }
+        }
+    }
+    best_id
+}
+
+/// Casts a spell from Hand, Graveyard (MayPlay), or Command zone onto the stack,
+/// handling Aura targets (Creature / Creature.inZoneGraveyard / Player), Spell targets (Reanimate / Victimize),
+/// additional sacrifice costs (Diabolic Intent), and CommitCrime!
+pub fn cast_spell_from_zone_ex(
+    mut g: Game,
+    player_idx: u32,
+    card_id: u64,
+    pref_target: str,
+    pref_sac: str,
+    tokens: Map<str, CardRulesData>,
+) -> bool {
+    let .Some(idx) = g.find_card_idx(card_id) else { return false }
+    if g.cards[idx].rules.card_type.is_land() { return false }
+    let from_gy = g.cards[idx].zone is .Graveyard
+    if from_gy && !g.can_may_play_from_graveyard(idx) { return false }
+
+    let has_flash = (g.cards[idx].active_keywords_mask() & KW_FLASH) != 0u32
+        || g.cards[idx].rules.card_type.is_instant()
+        || g.cards[idx].rules.keywords.contains("MayFlashSac")
+    if !has_flash {
+        if g.active_player != player_idx || !g.stack.is_empty() { return false }
+        if !(g.phase is .Main1) && !(g.phase is .Main2) { return false }
+    }
+
+    let cost = g.effective_mana_cost(player_idx, idx)
+    let from_cmd = g.cards[idx].zone is .Command
+
+    // Check additional sacrifice cost on SP$ (e.g. Diabolic Intent `Cost$ 1 B Sac<1/Creature>`)
+    let ab_script = if !g.cards[idx].rules.abilities.is_empty() && !g.cards[idx].rules.card_type.is_permanent() {
+        g.cards[idx].rules.abilities[0].clone()
+    } else {
+        ""
+    }
+    let sac_id: u64 = 0u64
+    if !ab_script.is_empty() {
+        let sfp = parse_forge_params(ab_script)
+        let cs = parse_cost_spec(sfp.get_str("Cost"))
+        if cs.has_sac {
+            sac_id = find_sacrifice_target_valid(g, player_idx, pref_sac, cs.sac_valid, card_id)
+            if sac_id == 0u64 { return false }
+        }
+    }
+
+    // Choose spell targets BEFORE paying mana
+    let target_card_ids: Vec<u64> = []
+    let target_player: i32 = -1i32
+    let target_zone: ZoneKind = .Battlefield
+    let committed_crime: bool = false
+
+    // A. Aura spells (Animate Dead, Dance of the Dead, All That Glitters, Curse of Opulence!)
+    if g.cards[idx].is_aura_now() {
+        let espec = g.cards[idx].enchant_spec.clone()
+        if espec == "Player" || espec.starts_with("Player.") {
+            let opp = g.lowest_life_opponent(player_idx)
+            if opp < 0i32 { return false }
+            target_player = opp
+            if opp.to_u32() != player_idx { committed_crime = true }
+        } else if espec.contains("inZoneGraveyard") {
+            target_zone = .Graveyard
+            let tid = pick_card_target(g, player_idx, .Graveyard, "Creature", pref_target, card_id)
+            if tid == 0u64 { return false }
+            target_card_ids.push(tid)
+            if g.find_card_idx(tid) is .Some(tci) {
+                if g.cards[tci].owner != player_idx { committed_crime = true }
+            }
+        } else {
+            target_zone = .Battlefield
+            let attach_logic = g.cards[idx].rules.svars.get("AttachAILogic") ?? ""
+            let want_valid = if attach_logic == "Pump" {
+                "Creature.YouCtrl"
+            } else {
+                "Creature"
+            }
+            let tid = pick_card_target(g, player_idx, .Battlefield, want_valid, pref_target, card_id)
+            if tid == 0u64 { return false }
+            target_card_ids.push(tid)
+            if g.find_card_idx(tid) is .Some(tci) {
+                if g.cards[tci].controller != player_idx { committed_crime = true }
+            }
+        }
+    } else if !ab_script.is_empty() {
+        // B. Targeted Instant / Sorcery (e.g. Reanimate)
+        let sfp = parse_forge_params(ab_script)
+        let valid_tgts = sfp.get_str("ValidTgts")
+        if !valid_tgts.is_empty() {
+            let orig_s = sfp.get_str("Origin")
+            target_zone = if orig_s == "Graveyard" { .Graveyard } else { .Battlefield }
+            if valid_tgts == "Opponent" || valid_tgts == "Player" {
+                let opp = g.lowest_life_opponent(player_idx)
+                if opp < 0i32 { return false }
+                target_player = opp
+                if opp.to_u32() != player_idx { committed_crime = true }
+            } else {
+                let tid = pick_card_target(g, player_idx, target_zone, valid_tgts, pref_target, card_id)
+                if tid == 0u64 { return false }
+                target_card_ids.push(tid)
+                if g.find_card_idx(tid) is .Some(tci) {
+                    let is_opp = if target_zone is .Battlefield { g.cards[tci].controller != player_idx } else { g.cards[tci].owner != player_idx }
+                    if is_opp { committed_crime = true }
+                }
+            }
+        }
+    }
+
+    if !g.auto_pay_cost(player_idx, cost, tokens) { return false }
+    if sac_id != 0u64 {
+        g.sacrifice_card(sac_id, tokens)
+    }
+
+    let .Some(idx2) = g.find_card_idx(card_id) else { return false }
+    g.cards[idx2].zone = .Stack
+    if from_cmd {
+        g.cards[idx2].commander_casts += 1u32
+    }
+
+    let cname = g.cards[idx2].active_name()
+    let is_cmd = g.cards[idx2].is_commander
+    let sid = g.next_stack_id
+    g.next_stack_id += 1u64
+    g.stack.push(StackItem {
+        id: sid,
+        kind: .Spell,
+        source_card_id: card_id,
+        source_name: cname.clone(),
+        controller: player_idx,
+        description: cname.clone(),
+        ability_script: move ab_script,
+        target_card_ids: move target_card_ids,
+        target_player,
+        target_zone,
+        triggered_card_id: 0u64,
+        triggered_card_controller: player_idx,
+        triggered_card_was_attacking: false,
+        triggered_defending_player: -1i32,
+        trigger_life_amount: 0i32,
+        delayed_remembered_ids: [],
+        require_source_on_bf: false,
+        is_optional: false,
+        is_commander: is_cmd,
+        x_paid: 0i32,
+    })
+
+    if g.tracking_active {
+        let pi = player_idx.to_u64()
+        g.players[pi].telemetry.spells_cast += 1u32
+        g.players[pi].telemetry.inc_cast(cname)
+        if is_cmd {
+            g.players[pi].telemetry.commander_casts += 1u32
+            if g.players[pi].telemetry.first_commander_turn == -1i32 {
+                g.players[pi].telemetry.first_commander_turn = g.round_turn().to_i32()
+            }
+        }
+        let pname = g.players[pi].name.clone()
+        g.trace("Cast: $pname -> $cname")
+    }
+
+    g.check_spell_cast_triggers(card_id, player_idx)
+    if committed_crime {
+        g.check_commit_crime_triggers(player_idx)
+    }
+    true
+}
+
+priv fn pick_card_target(
+    g: Game,
+    player_idx: u32,
+    zone: ZoneKind,
+    valid_expr: str,
+    pref_name: str,
+    source_id: u64,
+) -> u64 {
+    if !pref_name.is_empty() {
+        for c in g.cards {
+            if c.zone == zone && !c.phased_out && ascii_eq_ignore_case(c.active_name(), pref_name) {
+                if card_matches_valid_expr_full(c.prop_view(false), c.active_card_type(), c.active_name(), valid_expr, player_idx, source_id, 0u64, 0i32) {
+                    return c.id
+                }
+            }
+        }
+    }
+    let best_id: u64 = 0u64
+    let best_sc: i64 = -1000i64
+    for c in g.cards {
+        if c.zone == zone && !c.phased_out {
+            if card_matches_valid_expr_full(c.prop_view(false), c.active_card_type(), c.active_name(), valid_expr, player_idx, source_id, 0u64, 0i32) {
+                let sc = c.rules.mana_cost.cmc.to_i64() * 10i64 + c.net_power().to_i64() * 3i64 + c.net_toughness().to_i64()
+                if sc > best_sc { best_sc = sc; best_id = c.id }
+            }
+        }
+    }
+    best_id
+}
+
+pub fn cast_spell_from_zone(mut g: Game, player_idx: u32, card_id: u64, tokens: Map<str, CardRulesData>) -> bool {
+    cast_spell_from_zone_ex(mut g, player_idx, card_id, "", "", tokens)
+}
+
+/// Full AristocratsAiController + Forge inline synchronous AI priority decision maker!
+priv fn ai_choose_and_play(mut g: Game, player_idx: u32, tokens: Map<str, CardRulesData>) -> bool {
+    g.ai_memory.reset_if_new_turn(g.turn_number)
+    let is_my_main = g.active_player == player_idx && ((g.phase is .Main1) || (g.phase is .Main2))
+    let is_smart = g.smart_ai_seats[player_idx.to_u64()]
+
+    // 0. Instant-speed stack interaction (Counterspells when opponent casts a spell!)
+    if !g.stack.is_empty() {
+        return ai_try_cast_general_spell(mut g, player_idx, false, tokens)
+    }
+
+    // 1. Live Aristocrats Combo Loops & Finite Lethal Sac Burst (active for smart_ai or Aristocrats decks!)
+    if is_smart && g.smart_actions_this_turn < 120u32 {
+        if try_aristocrats_combo_step(mut g, player_idx, is_my_main, tokens) {
+            g.smart_actions_this_turn += 1u32
+            return true
+        }
+    }
+
+    if !is_my_main {
+        // Instant-speed removal during opponent's DeclareAttackers or EndStep
+        if (g.phase is .DeclareAttackers) || (g.phase is .EndStep) {
+            return ai_try_cast_general_spell(mut g, player_idx, false, tokens)
+        }
+        return false
+    }
+
+    // 2. Play land first & crack fetchlands
+    if ai_try_play_land(mut g, player_idx, tokens) {
+        return true
+    }
+    if ai_try_crack_fetchland(mut g, player_idx, tokens) {
+        return true
+    }
+
+    // 3. Proactive high-impact spells in hand (Victimize, Reanimate, Living Death, Tutors, Animate Dead, Necromancy, Curse of Opulence)
+    if try_cast_key_sorcery_or_aura(mut g, player_idx, tokens) {
+        return true
+    }
+
+    // 4. General Script-Driven SpellAbilityAi (Removal, Sweepers, Draw, Ramp, Tokens, Amass, Dig, Burn, GainControl!)
+    if ai_try_cast_general_spell(mut g, player_idx, true, tokens) {
+        return true
+    }
+
+    // 5. Equip Skullclamp onto disposable 1-toughness creature & equip general Equipment (Voltron!)
+    if try_equip_skullclamp(mut g, player_idx, tokens) {
+        return true
+    }
+    if ai_try_equip_general(mut g, player_idx, tokens) {
+        return true
+    }
+
+    // 5. Cast highest-CMC affordable permanent spell from Hand / Command / Graveyard (Gravecrawler)
+    let best_id: u64 = 0u64
+    let best_score: i64 = -1i64
+    let i: u64 = 0u64
+    while i < g.cards.len() {
+        let c = g.cards[i]
+        let zone_ok = (c.owner == player_idx)
+            && ((c.zone is .Hand) || (c.zone is .Command) || ((c.zone is .Graveyard) && g.can_may_play_from_graveyard(i)))
+        if zone_ok && !c.rules.card_type.is_land() && c.rules.card_type.is_permanent() {
+            // Don't cast Necromancy if no creature in any graveyard
+            if c.active_name() == "Necromancy" && !any_creature_in_any_graveyard(g) {
+                i += 1u64
+                continue
+            }
+            // Don't cast Aura without legal target
+            if c.is_aura_now() {
+                let espec = c.enchant_spec
+                if espec.contains("inZoneGraveyard") && !any_creature_in_any_graveyard(g) {
+                    i += 1u64
+                    continue
+                }
+                if !espec.contains("inZoneGraveyard") && !(espec == "Player" || espec.starts_with("Player.")) {
+                    if pick_card_target(g, player_idx, .Battlefield, "Creature.YouCtrl", "", c.id) == 0u64 {
+                        i += 1u64
+                        continue
+                    }
+                }
+            }
+            let cost = g.effective_mana_cost(player_idx, i)
+            if !cost.no_cost && g.can_afford_cost(player_idx, cost) {
+                let sc: i64 = cost.cmc.to_i64() * 10i64
+                    + (if c.is_commander { 25i64 } else { 0i64 })
+                    + (if c.rules.card_type.is_creature() { 15i64 } else { 5i64 })
+                if sc > best_score {
+                    best_score = sc
+                    best_id = c.id
+                }
+            }
+        }
+        i += 1u64
+    }
+    if best_id != 0u64 {
+        return cast_spell_from_zone(mut g, player_idx, best_id, tokens)
+    }
+
+    // 6. Activate Planeswalker loyalty abilities (e.g. Elspeth [+1] or [0])
+    let pi: u64 = 0u64
+    while pi < g.cards.len() {
+        let c = g.cards[pi]
+        if c.controller == player_idx && (c.zone is .Battlefield) && !c.phased_out && !c.loyalty_activated_this_turn
+            && ((c.active_core_types() & TYPE_PLANESWALKER) != 0u32)
+        {
+            let cid = c.id
+            let abs = c.rules.abilities.clone()
+            for ab in abs {
+                if ab.contains("Planeswalker$ True") && !ab.contains("Ultimate$ True") {
+                    if activate_card_ability(mut g, player_idx, cid, ab, "", "", tokens) {
+                        return true
+                    }
+                }
+            }
+        }
+        pi += 1u64
+    }
+
+    false
+}
+
+priv fn any_creature_in_any_graveyard(g: Game) -> bool {
+    for c in g.cards {
+        if (c.zone is .Graveyard) && c.is_creature_now() { return true }
+    }
+    false
+}
+
+priv fn try_cast_key_sorcery_or_aura(mut g: Game, player_idx: u32, tokens: Map<str, CardRulesData>) -> bool {
+    let i: u64 = 0u64
+    while i < g.cards.len() {
+        let c = g.cards[i]
+        if c.owner == player_idx && (c.zone is .Hand) {
+            let nm = c.active_name()
+            let cid = c.id
+            if nm == "Victimize" {
+                let gy_cr: u32 = 0u32
+                let bf_cr: u32 = 0u32
+                for x in g.cards {
+                    if x.owner == player_idx && (x.zone is .Graveyard) && x.is_creature_now() { gy_cr += 1u32 }
+                    if x.controller == player_idx && (x.zone is .Battlefield) && !x.phased_out && x.is_creature_now() { bf_cr += 1u32 }
+                }
+                if gy_cr >= 2u32 && bf_cr >= 1u32 && g.can_afford_cost(player_idx, c.rules.mana_cost) {
+                    if cast_spell_from_zone(mut g, player_idx, cid, tokens) { return true }
+                }
+            } else if nm == "Reanimate" || nm == "Animate Dead" || nm == "Dance of the Dead" || nm == "Necromancy" {
+                if any_creature_in_any_graveyard(g) && g.can_afford_cost(player_idx, c.rules.mana_cost) {
+                    if cast_spell_from_zone(mut g, player_idx, cid, tokens) { return true }
+                }
+            } else if nm == "Curse of Opulence" || nm == "Demonic Tutor" || nm == "Buried Alive" || nm == "Living Death" || nm == "Lively Dirge" {
+                if g.can_afford_cost(player_idx, c.rules.mana_cost) {
+                    if cast_spell_from_zone(mut g, player_idx, cid, tokens) { return true }
+                }
+            } else if nm == "Diabolic Intent" {
+                let has_fodder = find_disposable_fodder_id(g, player_idx, 0u64) != 0u64
+                if has_fodder && g.can_afford_cost(player_idx, c.rules.mana_cost) {
+                    if cast_spell_from_zone(mut g, player_idx, cid, tokens) { return true }
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn try_equip_skullclamp(mut g: Game, player_idx: u32, tokens: Map<str, CardRulesData>) -> bool {
+    let clamp_id: u64 = 0u64
+    let clamp_att: u64 = 0u64
+    for c in g.cards {
+        if c.controller == player_idx && (c.zone is .Battlefield) && !c.phased_out && c.active_name() == "Skullclamp" {
+            clamp_id = c.id
+            clamp_att = c.attached_to_card
+            break
+        }
+    }
+    if clamp_id == 0u64 || g.estimate_available_mana(player_idx) < 1u32 { return false }
+    let tgt_id: u64 = 0u64
+    let best_sc: i64 = 1_000_000i64
+    for c in g.cards {
+        if c.controller == player_idx && (c.zone is .Battlefield) && !c.phased_out && c.is_creature_now()
+            && c.net_toughness() == 1i32 && c.id != clamp_att
+        {
+            let sc = ai_sacrifice_priority(c)
+            if sc < 150i64 && sc < best_sc { best_sc = sc; tgt_id = c.id }
+        }
+    }
+    if tgt_id == 0u64 { return false }
+    if !g.auto_pay_cost(player_idx, parse_mana_cost("1"), tokens) { return false }
+    if g.find_card_idx(clamp_id) is .Some(cidx) {
+        g.cards[cidx].attached_to_card = tgt_id
+        g.touch_traits()
+        g.check_sbas(tokens)
+        return true
+    }
+    false
+}
+
+priv fn find_disposable_fodder_id(g: Game, player_idx: u32, exclude_id: u64) -> u64 {
+    let best_id: u64 = 0u64
+    let best_sc: i64 = 150i64
+    for c in g.cards {
+        if c.controller == player_idx && (c.zone is .Battlefield) && !c.phased_out && c.is_creature_now() && c.id != exclude_id {
+            let sc = ai_sacrifice_priority(c)
+            if sc < best_sc { best_sc = sc; best_id = c.id }
+        }
+    }
+    best_id
+}
+
+priv fn find_bf_card_by_name(g: Game, player_idx: u32, name: str) -> u64 {
+    for c in g.cards {
+        if c.controller == player_idx && (c.zone is .Battlefield) && !c.phased_out && c.active_name() == name {
+            return c.id
+        }
+    }
+    0u64
+}
+
+priv fn find_gy_card_by_name(g: Game, player_idx: u32, name: str) -> u64 {
+    for c in g.cards {
+        if c.owner == player_idx && (c.zone is .Graveyard) && c.active_name() == name {
+            return c.id
+        }
+    }
+    0u64
+}
+
+priv fn try_aristocrats_combo_step(mut g: Game, player_idx: u32, is_my_main: bool, tokens: Map<str, CardRulesData>) -> bool {
+    let soultrader = find_bf_card_by_name(g, player_idx, "Warren Soultrader")
+    let zealot = find_bf_card_by_name(g, player_idx, "Umbral Collar Zealot")
+    let woe = find_bf_card_by_name(g, player_idx, "Woe Strider")
+    let seer = find_bf_card_by_name(g, player_idx, "Viscera Seer")
+    let feeder = find_bf_card_by_name(g, player_idx, "Carrion Feeder")
+
+    let drainer_count: i32 = 0i32
+    let has_lifegain_drainer: bool = false
+    let has_crime_drainer: bool = false
+    for c in g.cards {
+        if c.controller == player_idx && (c.zone is .Battlefield) && !c.phased_out {
+            let nm = c.active_name()
+            if nm == "Blood Artist" || nm == "Sephiroth, Fabled SOLDIER" || nm == "Vein Ripper" || nm == "Falkenrath Noble" {
+                drainer_count += 1i32
+                has_lifegain_drainer = true
+                has_crime_drainer = true
+            } else if nm == "Zulaport Cutthroat" || nm == "Bastion of Remembrance" || nm == "Cruel Celebrant" || nm == "Carmen, Cruel Skymarcher" {
+                drainer_count += 1i32
+                has_lifegain_drainer = true
+            } else if nm == "Marionette Apprentice" || nm == "Mayhem Devil" {
+                drainer_count += 1i32
+            }
+        }
+    }
+
+    // LOOP 1: Warren Soultrader + Gravecrawler + Lifegain Drainer
+    if is_my_main && soultrader != 0u64 && has_lifegain_drainer && g.players[player_idx.to_u64()].life > 1i32 {
+        let gc_bf = find_bf_card_by_name(g, player_idx, "Gravecrawler")
+        let gc_gy = find_gy_card_by_name(g, player_idx, "Gravecrawler")
+        if gc_bf != 0u64 {
+            if activate_first_sac_ability(mut g, player_idx, soultrader, "Gravecrawler", tokens) { return true }
+        } else if gc_gy != 0u64 {
+            if g.can_afford_cost(player_idx, parse_mana_cost("B")) {
+                if cast_spell_from_zone(mut g, player_idx, gc_gy, tokens) { return true }
+            }
+        }
+    }
+
+    // LOOP 2: Warren Soultrader + Forsaken Miner + Crime Drainer
+    if soultrader != 0u64 && has_crime_drainer && g.players[player_idx.to_u64()].life > 1i32 {
+        let miner_bf = find_bf_card_by_name(g, player_idx, "Forsaken Miner")
+        if miner_bf != 0u64 && g.can_afford_cost(player_idx, parse_mana_cost("B")) {
+            if activate_first_sac_ability(mut g, player_idx, soultrader, "Forsaken Miner", tokens) { return true }
+        }
+    }
+
+    // LOOP 5: Karmic Guide + Reveillark + Free Sac Outlet + Drainer
+    if drainer_count > 0i32 {
+        let outlet = if seer != 0u64 { seer }
+            else if feeder != 0u64 { feeder }
+            else if woe != 0u64 { woe }
+            else if zealot != 0u64 { zealot }
+            else if soultrader != 0u64 && g.players[player_idx.to_u64()].life > 1i32 { soultrader }
+            else { 0u64 }
+        if outlet != 0u64 {
+            let kg_bf = find_bf_card_by_name(g, player_idx, "Karmic Guide")
+            let rv_bf = find_bf_card_by_name(g, player_idx, "Reveillark")
+            let kg_gy = find_gy_card_by_name(g, player_idx, "Karmic Guide")
+            if kg_bf != 0u64 && rv_bf != 0u64 {
+                if activate_first_sac_ability(mut g, player_idx, outlet, "Karmic Guide", tokens) { return true }
+            } else if rv_bf != 0u64 && kg_gy != 0u64 {
+                if activate_first_sac_ability(mut g, player_idx, outlet, "Reveillark", tokens) { return true }
+            }
+        }
+    }
+
+    // Finite Lethal Sac Burst
+    if drainer_count > 0i32 {
+        let outlet = if zealot != 0u64 { zealot }
+            else if woe != 0u64 { woe }
+            else if seer != 0u64 { seer }
+            else if feeder != 0u64 { feeder }
+            else if soultrader != 0u64 { soultrader }
+            else { 0u64 }
+        if outlet != 0u64 {
+            let teysa_mult: i32 = if find_bf_card_by_name(g, player_idx, "Teysa Karlov") != 0u64 { 2i32 } else { 1i32 }
+            let eff_drain = drainer_count * teysa_mult
+            let fodder_cnt: i32 = 0i32
+            let best_fodder: str = ""
+            let best_sc: i64 = 1_000_000i64
+            for c in g.cards {
+                if c.controller == player_idx && (c.zone is .Battlefield) && !c.phased_out && c.is_creature_now() && c.id != outlet {
+                    let sc = ai_sacrifice_priority(c)
+                    if sc < 400i64 {
+                        fodder_cnt += 1i32
+                        if sc < best_sc { best_sc = sc; best_fodder = c.active_name() }
+                    }
+                }
+            }
+            let opp = g.lowest_life_opponent(player_idx)
+            if opp >= 0i32 && fodder_cnt * eff_drain >= g.players[opp.to_u64()].life && !best_fodder.is_empty() {
+                if activate_first_sac_ability(mut g, player_idx, outlet, best_fodder, tokens) { return true }
+            }
+        }
+    }
+
+    false
+}
+
+priv fn activate_first_sac_ability(mut g: Game, player_idx: u32, outlet_id: u64, sac_name: str, tokens: Map<str, CardRulesData>) -> bool {
+    let .Some(oidx) = g.find_card_idx(outlet_id) else { return false }
+    let abs = g.cards[oidx].rules.abilities.clone()
+    for ab in abs {
+        if ab.contains("Sac<") {
+            if activate_card_ability(mut g, player_idx, outlet_id, ab, sac_name, "", tokens) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Declares attackers using full Forge AiAttackController + CombatMemo.
+pub fn ai_declare_attackers(mut g: Game) -> Vec<u64> {
+    ai_declare_attackers_full(mut g)
+}
+
+/// Declares blockers using full Forge AiBlockController + CombatMemo.
+pub fn ai_declare_blockers(mut g: Game) {
+    ai_declare_blockers_full(mut g)
+}
+
+/// Runs a priority round until all players pass and the stack is empty.
+pub fn run_priority_until_empty(mut g: Game, tokens: Map<str, CardRulesData>) {
+    let iter_guard: u32 = 0u32
+    while !g.game_over && iter_guard < 2500u32 {
+        iter_guard += 1u32
+        let acted: bool = false
+        let n = g.players.len()
+        let offset: u64 = 0u64
+        while offset < n && !g.game_over {
+            let p_idx: u32 = ((g.active_player.to_u64() + offset) % n).to_u32()
+            if !g.players[p_idx.to_u64()].has_lost {
+                if run_priority_step(mut g, p_idx, tokens) {
+                    acted = true
+                    break
+                }
+            }
+            offset += 1u64
+        }
+        if acted {
+            continue
+        }
+        if !g.stack.is_empty() {
+            g.resolve_top_of_stack(tokens)
+            continue
+        }
+        break
+    }
+}
+
+/// Runs a full game loop from the current turn/phase until game_over or stop condition (100% pure, zero I/O!).
+pub fn run_game_loop(mut g: Game, tokens: Map<str, CardRulesData>) {
+    g.recompute_continuous_layers()
+    let first_step: bool = true
+    let turn_guard: u32 = 0u32
+    while !g.game_over && turn_guard < 2000u32 {
+        turn_guard += 1u32
+        let _phase_rev = if g.fast_hooks.has_turn_phase_reversed { false } else { false }
+
+        if !first_step {
+            g.turn_number += 1u32
+            let n = g.players.len()
+            let next_p = (g.active_player.to_u64() + 1u64) % n
+            let tries: u64 = 0u64
+            while g.players[next_p].has_lost && tries < n {
+                next_p = (next_p + 1u64) % n
+                tries += 1u64
+            }
+            g.active_player = next_p.to_u32()
+            g.phase = .Untap
+            g.smart_actions_this_turn = 0u32
+
+            if g.tracking_active {
+                let aname = g.players[g.active_player.to_u64()].name.clone()
+                let tn = g.turn_number
+                g.trace("TurnBegan: $aname (turn $tn)")
+                if g.max_turns > 0u32 && g.turn_number > g.max_turns {
+                    g.max_turns_reached = true
+                    g.game_over = true
+                    g.is_draw = true
+                    g.win_condition = "Draw"
+                    break
+                }
+            }
+        }
+        first_step = false
+
+        if g.phase is .Untap {
+            let ap = g.active_player
+            g.players[ap.to_u64()].lands_played_this_turn = 0u32
+            g.attackers_declared_this_turn = 0u32
+            // 1. Phasing step (CR 502.1): phase in permanents phased out by active player -> ALWAYS touch_traits()!
+            let phased_any: bool = false
+            let ci: u64 = 0u64
+            while ci < g.cards.len() {
+                if (g.cards[ci].zone is .Battlefield) && g.cards[ci].phased_out && g.cards[ci].phased_out_by == ap.to_i32() {
+                    g.cards[ci].phased_out = false
+                    g.cards[ci].phased_out_by = -1i32
+                    phased_any = true
+                }
+                if g.cards[ci].temp_until_next_turn_owner == ap.to_i32() {
+                    g.cards[ci].temp_keywords_add = 0u32
+                    g.cards[ci].temp_until_next_turn_owner = -1i32
+                    phased_any = true
+                }
+                g.cards[ci].resolved_this_turn = 0u32
+                g.cards[ci].attacked_this_turn = false
+                g.cards[ci].loyalty_activated_this_turn = false
+                ci += 1u64
+            }
+            if phased_any {
+                g.touch_traits()
+                g.recompute_continuous_layers()
+            }
+            // 2. Untap permanents controlled by active player (respecting R:Event$ Untap CantHappen!)
+            let ui: u64 = 0u64
+            while ui < g.cards.len() {
+                if g.cards[ui].controller == ap && (g.cards[ui].zone is .Battlefield) && !g.cards[ui].phased_out {
+                    if !g.should_skip_untap(ui) {
+                        g.cards[ui].tapped = false
+                    }
+                    g.cards[ui].summoning_sick = false
+                }
+                ui += 1u64
+            }
+            g.phase = .Upkeep
+        }
+        if g.game_over { break }
+
+        if g.phase is .Upkeep {
+            g.check_phase_triggers(.Upkeep, tokens)
+            run_priority_until_empty(mut g, tokens)
+            g.phase = .Draw
+        }
+        if g.game_over { break }
+
+        if g.phase is .Draw {
+            if !g.should_skip_phase(g.active_player, .Draw) {
+                if g.turn_number > 1u32 || g.is_commander || g.players.len() > 2u64 {
+                    g.draw_one_card(g.active_player)
+                    g.check_sbas(tokens)
+                }
+                if !g.game_over {
+                    run_priority_until_empty(mut g, tokens)
+                }
+            }
+            g.phase = .Main1
+        }
+        if g.game_over { break }
+
+        if g.phase is .Main1 {
+            run_priority_until_empty(mut g, tokens)
+            g.phase = .BeginCombat
+        }
+        if g.game_over { break }
+
+        if g.phase is .BeginCombat {
+            g.players[g.active_player.to_u64()].mana_pool.clear()
+            g.check_phase_triggers(.BeginCombat, tokens)
+            run_priority_until_empty(mut g, tokens)
+            g.phase = .DeclareAttackers
+        }
+        if g.game_over { break }
+
+        if g.phase is .DeclareAttackers {
+            let attackers = ai_declare_attackers(mut g)
+            if !attackers.is_empty() {
+                g.check_attack_triggers(attackers, tokens)
+                run_priority_until_empty(mut g, tokens)
+                g.phase = .DeclareBlockers
+            } else {
+                g.phase = .EndCombat
+            }
+        }
+        if g.game_over { break }
+
+        if g.phase is .DeclareBlockers {
+            ai_declare_blockers(mut g)
+            run_priority_until_empty(mut g, tokens)
+            g.phase = .FirstStrikeDamage
+        }
+        if g.game_over { break }
+
+        if g.phase is .FirstStrikeDamage {
+            g.resolve_combat_damage(true, tokens)
+            if !g.game_over {
+                run_priority_until_empty(mut g, tokens)
+            }
+            g.phase = .CombatDamage
+        }
+        if g.game_over { break }
+
+        if g.phase is .CombatDamage {
+            g.resolve_combat_damage(false, tokens)
+            if !g.game_over {
+                run_priority_until_empty(mut g, tokens)
+            }
+            g.phase = .EndCombat
+        }
+        if g.game_over { break }
+
+        if g.phase is .EndCombat {
+            g.check_phase_triggers(.EndCombat, tokens)
+            let ci: u64 = 0u64
+            while ci < g.cards.len() {
+                g.cards[ci].attacking = false
+                g.cards[ci].blocking = false
+                g.cards[ci].blocking_attacker_id = 0u64
+                ci += 1u64
+            }
+            // Expire UntilEndOfCombat TempEffects
+            let keep_eff: Vec<TempEffectInst> = []
+            for eff in g.temp_effects {
+                if eff.duration != "UntilEndOfCombat" { keep_eff.push(eff.clone()) }
+            }
+            g.temp_effects = move keep_eff
+            g.touch_traits()
+            g.phase = .Main2
+        }
+        if g.game_over { break }
+
+        if g.phase is .Main2 {
+            g.players[g.active_player.to_u64()].mana_pool.clear()
+            run_priority_until_empty(mut g, tokens)
+            g.phase = .EndStep
+        }
+        if g.game_over { break }
+
+        if g.phase is .EndStep {
+            g.check_phase_triggers(.EndStep, tokens)
+            run_priority_until_empty(mut g, tokens)
+            g.phase = .Cleanup
+        }
+        if g.game_over { break }
+
+        if g.phase is .Cleanup {
+            let ap = g.active_player
+            let ci: u64 = 0u64
+            while ci < g.cards.len() {
+                g.cards[ci].damage_marked = 0i32
+                g.cards[ci].temp_power_mod = 0i32
+                g.cards[ci].temp_toughness_mod = 0i32
+                if g.cards[ci].temp_until_next_turn_owner < 0i32 {
+                    g.cards[ci].temp_keywords_add = 0u32
+                }
+                ci += 1u64
+            }
+            let keep_eff: Vec<TempEffectInst> = []
+            for eff in g.temp_effects {
+                if eff.duration != "UntilEndOfTurn" { keep_eff.push(eff.clone()) }
+            }
+            g.temp_effects = move keep_eff
+            g.touch_traits()
+
+            let pi: u64 = 0u64
+            while pi < g.players.len() {
+                g.players[pi].mana_pool.clear()
+                pi += 1u64
+            }
+            let hand_ids = g.zone_card_ids(ap, .Hand)
+            let hlen = hand_ids.len()
+            let drop_k: u64 = 0u64
+            while hlen > 7u64 + drop_k {
+                g.discard_card(hand_ids[hlen - 1u64 - drop_k], tokens)
+                drop_k += 1u64
+            }
+            if !g.stack.is_empty() {
+                run_priority_until_empty(mut g, tokens)
+            }
+
+            if g.tracking_active {
+                g.completed_turns += 1u32
+                let done = g.completed_turns
+                g.trace("TurnEnded (completed=$done)")
+                if g.stop_after_completed_turns > 0u32 && done >= g.stop_after_completed_turns {
+                    g.turn_number += 1u32
+                    let next_p = ((g.active_player.to_u64() + 1u64) % g.players.len()).to_u32()
+                    let aname = g.players[next_p.to_u64()].name.clone()
+                    let tn = g.turn_number
+                    g.trace("TurnBegan: $aname (turn $tn)")
+                    g.game_over = true
+                    g.is_draw = true
+                    g.win_condition = "Draw"
+                    break
+                }
+            }
+        }
+    }
+}

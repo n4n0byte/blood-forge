@@ -1,0 +1,312 @@
+namespace blood_forge
+
+// =============================================================================
+// MTG CR 614 Replacement Effects
+// Handles AddCounter (Hardened Scales, Doubling Season), CreateToken (Elspeth,
+// Doubling Season, Mondrak), ETBReplacement with CR 614.12 Lookahead (Master
+// Biomancer + All That Glitters), etbCounter (Triskelion), BeginPhase skip
+// (Necropotence), Untap skip (Dance of the Dead), and Transform (Sephiroth).
+// =============================================================================
+
+/// Applies all active R:Event$ AddCounter replacement effects on BF (e.g. Hardened Scales +1, Doubling Season x2).
+pub fn Game.apply_add_counter_replacements(
+    g: Game,
+    target_card_id: u64,
+    counter_type: str,
+    base_amount: i32,
+    is_effect: bool,
+) -> i32 {
+    if base_amount <= 0i32 || g.trait_index.repl_add_counter.is_empty() { return base_amount }
+    let .Some(tidx) = g.find_card_idx(target_card_id) else { return base_amount }
+    let tgt = g.cards[tidx]
+    let pv = tgt.prop_view(false)
+    let ct = tgt.active_card_type()
+    let tname = tgt.active_name()
+
+    let cur_amt: i32 = base_amount
+    for ri in g.trait_index.repl_add_counter {
+        let c = g.cards[ri]
+        for rline in c.rules.replacements {
+            let fp = parse_forge_params(rline)
+            if fp.get_str("Event") != "AddCounter" { continue }
+            let az = fp.get_str("ActiveZones")
+            if !az.is_empty() && az != "Battlefield" { continue }
+            if fp.get_str("EffectOnly") == "True" && !is_effect { continue }
+            let vct = fp.get_str("ValidCounterType")
+            if !vct.is_empty() && vct != counter_type { continue }
+            let vc = fp.get_str("ValidCard")
+            if !vc.is_empty() {
+                if !card_matches_valid_expr_full(pv, ct, tname, vc, c.controller, c.id, c.attached_to_card, 0i32) {
+                    continue
+                }
+            }
+            let rw_key = fp.get_str("ReplaceWith")
+            let rw_script = c.get_svar(rw_key)
+            if rw_script.is_empty() { continue }
+            let rfp = parse_forge_params(rw_script)
+            let amt_key = rfp.get_str("Amount")
+            let expr = c.get_svar(amt_key)
+            if expr.contains("ReplaceCount$$CounterNum/Plus.") {
+                let idx_dot = expr.len() - 1u64
+                let add_n = parse_i32_signed(expr[idx_dot..].clone())
+                cur_amt += if add_n > 0i32 { add_n } else { 1i32 }
+            } else if expr.contains("ReplaceCount$$CounterNum/Twice") {
+                cur_amt = cur_amt * 2i32
+            }
+        }
+    }
+    cur_amt
+}
+
+/// Adds `base_amount` counters of `counter_type` to `card_id`, routing through CR 614 AddCounter replacements.
+pub fn Game.add_counters(
+    mut g: Game,
+    card_id: u64,
+    counter_type: str,
+    base_amount: i32,
+    is_effect: bool,
+) {
+    if base_amount <= 0i32 { return }
+    let final_amt = g.apply_add_counter_replacements(card_id, counter_type, base_amount, is_effect)
+    if final_amt <= 0i32 { return }
+    if g.find_card_idx(card_id) is .Some(idx) {
+        if counter_type == "P1P1" {
+            g.cards[idx].p1p1_counters += final_amt
+        } else if counter_type == "M1M1" {
+            g.cards[idx].m1m1_counters += final_amt
+        } else if counter_type == "LOYALTY" {
+            g.cards[idx].loyalty_counters += final_amt
+        }
+        g.touch_traits()
+    }
+}
+
+/// Applies all active R:Event$ CreateToken replacement effects on BF (e.g. Elspeth, Storm Slayer; Doubling Season).
+pub fn Game.apply_create_token_replacements(g: Game, controller: u32, base_amount: u32) -> u32 {
+    if base_amount == 0u32 || g.trait_index.repl_create_token.is_empty() { return base_amount }
+    let cur: u32 = base_amount
+    for ri in g.trait_index.repl_create_token {
+        let c = g.cards[ri]
+        for rline in c.rules.replacements {
+            let fp = parse_forge_params(rline)
+            if fp.get_str("Event") != "CreateToken" { continue }
+            let az = fp.get_str("ActiveZones")
+            if !az.is_empty() && az != "Battlefield" { continue }
+            let vt = fp.get_str("ValidToken")
+            if vt.contains("YouCtrl") && c.controller != controller { continue }
+            let rw_key = fp.get_str("ReplaceWith")
+            let rw_script = c.get_svar(rw_key)
+            if rw_script.contains("ReplaceToken") {
+                cur = cur * 2u32
+            }
+        }
+    }
+    cur
+}
+
+/// Applies ETB replacement effects (CR 614.12 lookahead + etbCounter + Undying counter + Master Biomancer).
+/// MUST recompute continuous layers BEFORE evaluating replacement SVars (fixes opus_bug2!).
+pub fn Game.apply_etb_replacements(mut g: Game, entering_card_id: u64, extra_undying_p1p1: i32) {
+    // CR 614.12 Lookahead: evaluate continuous effects with the entering permanent's characteristics on BF!
+    g.touch_traits()
+    g.recompute_continuous_layers()
+
+    let .Some(eidx) = g.find_card_idx(entering_card_id) else { return }
+    let total_p1p1_to_add: i32 = extra_undying_p1p1
+    let mut_add_mutant: bool = false
+
+    // 1. Self K:etbCounter:<type>:<num>[:cond] (e.g. Triskelion enters with 3 +1/+1 counters)
+    let etb_ct = g.cards[eidx].rules.etb_counter_type.clone()
+    let etb_cn = g.cards[eidx].rules.etb_counter_num
+    let etb_cond = g.cards[eidx].rules.etb_counter_cond.clone()
+    if !etb_ct.is_empty() && etb_cn > 0i32 {
+        let cond_ok = if etb_cond.is_empty() {
+            true
+        } else if etb_cond.contains("escaped") {
+            g.cards[eidx].is_escaped
+        } else {
+            true
+        }
+        if cond_ok {
+            if etb_ct == "P1P1" {
+                total_p1p1_to_add += etb_cn
+            } else {
+                g.add_counters(entering_card_id, etb_ct, etb_cn, true)
+            }
+        }
+    }
+
+    // 2. Other BF permanents' K:ETBReplacement:Other:AddExtraCounter:... (indexed via TraitIndex!)
+    let epv = g.cards[eidx].prop_view(false)
+    let ect = g.cards[eidx].active_card_type()
+    let ename = g.cards[eidx].active_name()
+    let etb_others = g.trait_index.repl_etb_other.clone()
+    for oi in etb_others {
+        if oi != eidx {
+            let etb_rep = g.cards[oi].rules.etb_replacement.clone()
+            if etb_rep.starts_with("ETBReplacement:Other:") {
+                let parts = etb_rep.split(":")
+                if parts.len() >= 6u64 {
+                    let svar_key = parts[2].trim()
+                    let valid_s = parts[5].trim()
+                    if card_matches_valid_expr_full(epv, ect, ename, valid_s, g.cards[oi].controller, g.cards[oi].id, g.cards[oi].attached_to_card, 0i32) {
+                        let script = g.cards[oi].get_svar(svar_key)
+                        let fp = parse_forge_params(script)
+                        let ctype = fp.get_str("CounterType")
+                        let cnum_s = fp.get_str("CounterNum")
+                        let cnum = g.eval_svar_i32(oi, cnum_s, 0i32, false, 0i32)
+                        if ctype == "P1P1" && cnum > 0i32 {
+                            total_p1p1_to_add += cnum
+                        }
+                        let sub_k = fp.get_str("SubAbility")
+                        if !sub_k.is_empty() {
+                            let sub_s = g.cards[oi].get_svar(sub_k)
+                            if sub_s.contains("Types$ Mutant") {
+                                mut_add_mutant = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if total_p1p1_to_add > 0i32 {
+        // Route ALL ETB +1/+1 counters (Undying, etbCounter, Master Biomancer) through AddCounter replacements!
+        g.add_counters(entering_card_id, "P1P1", total_p1p1_to_add, true)
+    }
+    if mut_add_mutant {
+        if g.find_card_idx(entering_card_id) is .Some(idx2) {
+            if !g.cards[idx2].perm_subtypes_add.contains("Mutant") {
+                g.cards[idx2].perm_subtypes_add.push("Mutant")
+            }
+        }
+    }
+    g.touch_traits()
+}
+
+/// Checks R:Event$ BeginPhase | Skip$ True (e.g. Necropotence skipping Draw step!).
+pub fn Game.should_skip_phase(g: Game, player_idx: u32, phase: PhaseKind) -> bool {
+    if g.trait_index.repl_begin_phase.is_empty() { return false }
+    let pname = if phase is .Draw { "Draw" }
+        else if phase is .Upkeep { "Upkeep" }
+        else if phase is .Untap { "Untap" }
+        else { "" }
+    if pname.is_empty() { return false }
+    for ri in g.trait_index.repl_begin_phase {
+        let c = g.cards[ri]
+        for rline in c.rules.replacements {
+            let fp = parse_forge_params(rline)
+            if fp.get_str("Event") == "BeginPhase" && fp.get_str("Skip") == "True" {
+                let ph = fp.get_str("Phase")
+                let vp = fp.get_str("ValidPlayer")
+                if ph == pname && (vp == "You" && c.controller == player_idx) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Checks R:Event$ Untap | Layer$ CantHappen (e.g. Dance of the Dead enchanted creature doesn't untap).
+pub fn Game.should_skip_untap(g: Game, card_idx: u64) -> bool {
+    if g.trait_index.repl_untap.is_empty() { return false }
+    let tgt = g.cards[card_idx]
+    let pv = tgt.prop_view(false)
+    let ct = tgt.active_card_type()
+    let tname = tgt.active_name()
+    for ri in g.trait_index.repl_untap {
+        let c = g.cards[ri]
+        for rline in c.rules.replacements {
+            let fp = parse_forge_params(rline)
+            if fp.get_str("Event") == "Untap" && fp.get_str("Layer") == "CantHappen" {
+                let vc = fp.get_str("ValidCard")
+                if !vc.is_empty() && card_matches_valid_expr_full(pv, ct, tname, vc, c.controller, c.id, c.attached_to_card, 0i32) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Applies R:Event$ Transform on the transformed face (e.g. Sephiroth, One-Winged Angel -> Command-zone Emblem!).
+pub fn Game.apply_transform_replacements(mut g: Game, card_id: u64) {
+    let .Some(cidx) = g.find_card_idx(card_id) else { return }
+    let reps = if g.cards[cidx].transformed && g.cards[cidx].rules.has_alt_face {
+        g.cards[cidx].rules.alt_replacements.clone()
+    } else {
+        g.cards[cidx].rules.replacements.clone()
+    }
+    let ctrl = g.cards[cidx].controller
+    for rline in reps {
+        let fp = parse_forge_params(rline)
+        if fp.get_str("Event") == "Transform" {
+            let rw_key = fp.get_str("ReplaceWith")
+            let rw_script = g.cards[cidx].get_svar(rw_key)
+            if rw_script.starts_with("DB$ Effect") {
+                let efp = parse_forge_params(rw_script)
+                let emb_name = efp.get_str("Name")
+                let trig_key = efp.get_str("Triggers")
+                let trig_line = g.cards[cidx].get_svar(trig_key)
+                // Build an Emblem CardInst in Command zone carrying the emblem's trigger + SVars!
+                let emb_svars = if g.cards[cidx].transformed && g.cards[cidx].rules.has_alt_face {
+                    g.cards[cidx].rules.alt_svars.clone()
+                } else {
+                    g.cards[cidx].rules.svars.clone()
+                }
+                let emb_trigs: Vec<str> = if !trig_line.is_empty() { [trig_line] } else { [] }
+                let emb_rules = CardRulesData {
+                    name: if emb_name.is_empty() { "Emblem" } else { emb_name },
+                    raw_script: "",
+                    mana_cost: ManaCostInfo.zero(),
+                    card_type: CardTypeInfo.empty(),
+                    power: 0i32,
+                    toughness: 0i32,
+                    has_pt: false,
+                    loyalty: 0i32,
+                    color_mask: 0u8,
+                    color_identity: 0u8,
+                    keywords_mask: 0u32,
+                    keywords: [],
+                    triggers: move emb_trigs,
+                    abilities: [],
+                    statics: [],
+                    replacements: [],
+                    svars: move emb_svars,
+                    oracle: "",
+                    enchant_spec: "",
+                    mobilize_val: "",
+                    fabricate_val: 0u32,
+                    equip_cost: "",
+                    etb_counter_type: "",
+                    etb_counter_num: 0i32,
+                    etb_counter_cond: "",
+                    etb_replacement: "",
+                    has_alt_face: false,
+                    alt_name: "",
+                    alt_card_type: CardTypeInfo.empty(),
+                    alt_power: 0i32,
+                    alt_toughness: 0i32,
+                    alt_color_mask: 0u8,
+                    alt_keywords_mask: 0u32,
+                    alt_keywords: [],
+                    alt_triggers: [],
+                    alt_abilities: [],
+                    alt_statics: [],
+                    alt_replacements: [],
+                    alt_svars: Map.new(),
+                    ai_remove_deck: false,
+                    unsupported: false,
+                    can_be_commander: false,
+                    has_partner: false,
+                }
+                let eid = g.add_card(move emb_rules, ctrl, .Command, false, false, false)
+                if g.find_card_idx(eid) is .Some(eidx) {
+                    g.cards[eidx].is_emblem = true
+                }
+            }
+        }
+    }
+}

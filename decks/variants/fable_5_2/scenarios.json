@@ -1,0 +1,376 @@
+{
+  "name": "Terra Mardu Reanimator-Aristocrats (fable_5_2) Proof Suite",
+  "scenarios": [
+    {
+      "name": "terra_trance_mill_then_reanimates_gray_merchant",
+      "description": "Terra's Trance trigger mills two at beginning of combat and gives her flying; she flies over a ground blocker, pays {2}, and returns power-2 Gray Merchant of Asphodel from the graveyard, whose ETB drains for devotion.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 201,
+      "state": [
+        "turn=5",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=40",
+        "p1life=40",
+        "p0battlefield=Terra, Herald of Hope;Swamp;Plains;Mountain",
+        "p0graveyard=Gray Merchant of Asphodel",
+        "p0hand=",
+        "p0library=Swamp;Plains;Mountain;Swamp;Plains;Mountain;Swamp;Plains",
+        "p1battlefield=Steel Wall",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "assertions": {
+        "min_reanimations": 1,
+        "reanimated_cards": [
+          "Gray Merchant of Asphodel"
+        ],
+        "min_triggers_from": {
+          "Terra, Herald of Hope": 2,
+          "Gray Merchant of Asphodel": 1
+        },
+        "cards_on_battlefield": [
+          "Terra, Herald of Hope",
+          "Gray Merchant of Asphodel"
+        ],
+        "min_opponent_life_lost": 6
+      }
+    },
+    {
+      "name": "terra_rejects_power_greater_than_3",
+      "description": "Negative rules proof: Terra connects but cannot target Grave Titan (power 6 > 3), so it stays in the graveyard.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 202,
+      "state": [
+        "turn=5",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=40",
+        "p1life=40",
+        "p0battlefield=Terra, Herald of Hope;Swamp;Plains;Mountain",
+        "p0graveyard=Grave Titan",
+        "p0hand=",
+        "p0library=Swamp;Plains;Mountain;Swamp;Plains;Mountain;Swamp;Plains",
+        "p1battlefield=",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "assertions": {
+        "max_reanimations": 0,
+        "not_reanimated_cards": [
+          "Grave Titan"
+        ],
+        "cards_in_graveyard": [
+          "Grave Titan"
+        ],
+        "cards_not_on_battlefield": [
+          "Grave Titan"
+        ],
+        "min_opponent_life_lost": 3
+      }
+    },
+    {
+      "name": "karmic_guide_reveillark_woe_strider_loop",
+      "description": "Infinite loop proof with the deck's free outlet: Woe Strider sacrifices Karmic Guide then Reveillark; Reveillark returns Karmic Guide, which returns Reveillark. Blood Artist and Zulaport Cutthroat drain on every death.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 203,
+      "after_actions": "pass",
+      "state": [
+        "turn=6",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=30",
+        "p1life=8",
+        "p0battlefield=Woe Strider;Blood Artist;Zulaport Cutthroat;Karmic Guide;Reveillark",
+        "p0graveyard=",
+        "p0hand=",
+        "p0library=Swamp;Plains;Mountain;Swamp;Plains;Mountain;Swamp;Plains",
+        "p1battlefield=Wall of Denial;Wall of Denial",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "actions": [
+        {
+          "type": "activate",
+          "card": "Woe Strider",
+          "sacrifice": "Karmic Guide"
+        },
+        {
+          "type": "activate",
+          "card": "Woe Strider",
+          "sacrifice": "Reveillark"
+        },
+        {
+          "type": "activate",
+          "card": "Woe Strider",
+          "sacrifice": "Karmic Guide"
+        },
+        {
+          "type": "activate",
+          "card": "Woe Strider",
+          "sacrifice": "Reveillark"
+        }
+      ],
+      "assertions": {
+        "min_sacrifices": 4,
+        "min_reanimations": 4,
+        "reanimated_cards": [
+          "Karmic Guide",
+          "Reveillark"
+        ],
+        "min_triggers_from": {
+          "Reveillark": 2,
+          "Karmic Guide": 2,
+          "Blood Artist": 4,
+          "Zulaport Cutthroat": 4
+        },
+        "max_opponent_life": 0,
+        "player_won": true
+      }
+    },
+    {
+      "name": "mikaeus_triskelion_infinite_damage",
+      "description": "Mikaeus, the Unhallowed gives Triskelion undying and +1/+1. Triskelion pings the opponent, then shoots itself to death with no +1/+1 counters left, returns via undying with more counters, and repeats until the opponent is dead. No sacrifice outlet needed.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 204,
+      "after_actions": "pass",
+      "state": [
+        "turn=7",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=30",
+        "p1life=5",
+        "p0battlefield=Mikaeus, the Unhallowed;Triskelion|Counters:P1P1=3",
+        "p0graveyard=",
+        "p0hand=",
+        "p0library=Swamp;Plains;Mountain;Swamp;Plains;Mountain",
+        "p1battlefield=Wall of Denial;Wall of Denial",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "actions": [
+        {
+          "type": "activate",
+          "card": "Triskelion",
+          "target": "opponent"
+        },
+        {
+          "type": "activate",
+          "card": "Triskelion",
+          "target": "Triskelion"
+        },
+        {
+          "type": "activate",
+          "card": "Triskelion",
+          "target": "Triskelion"
+        },
+        {
+          "type": "activate",
+          "card": "Triskelion",
+          "target": "opponent"
+        },
+        {
+          "type": "activate",
+          "card": "Triskelion",
+          "target": "opponent"
+        },
+        {
+          "type": "activate",
+          "card": "Triskelion",
+          "target": "Triskelion"
+        },
+        {
+          "type": "activate",
+          "card": "Triskelion",
+          "target": "Triskelion"
+        },
+        {
+          "type": "activate",
+          "card": "Triskelion",
+          "target": "opponent"
+        },
+        {
+          "type": "activate",
+          "card": "Triskelion",
+          "target": "opponent"
+        }
+      ],
+      "assertions": {
+        "min_reanimations": 2,
+        "reanimated_cards": [
+          "Triskelion"
+        ],
+        "max_opponent_life": 0,
+        "player_won": true
+      }
+    },
+    {
+      "name": "skeleton_plunderer_grind_drain_lethal",
+      "description": "Recursive sacrifice engine: Woe Strider sacrifices Reassembling Skeleton repeatedly; Pitiless Plunderer makes a Treasure on each death, which (with two lands) pays to rebuy the Skeleton from the graveyard. Blood Artist + Zulaport Cutthroat drain 2 per death for lethal through blockers.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 205,
+      "after_actions": "pass",
+      "state": [
+        "turn=6",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=30",
+        "p1life=6",
+        "p0battlefield=Woe Strider;Pitiless Plunderer;Blood Artist;Zulaport Cutthroat;Reassembling Skeleton;Swamp;Swamp",
+        "p0graveyard=",
+        "p0hand=",
+        "p0library=Swamp;Plains;Mountain;Swamp;Plains;Mountain;Swamp;Plains",
+        "p1battlefield=Wall of Denial;Wall of Denial",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "actions": [
+        {
+          "type": "activate",
+          "card": "Woe Strider",
+          "sacrifice": "Reassembling Skeleton"
+        },
+        {
+          "type": "activate",
+          "card": "Reassembling Skeleton"
+        },
+        {
+          "type": "activate",
+          "card": "Woe Strider",
+          "sacrifice": "Reassembling Skeleton"
+        },
+        {
+          "type": "activate",
+          "card": "Reassembling Skeleton"
+        },
+        {
+          "type": "activate",
+          "card": "Woe Strider",
+          "sacrifice": "Reassembling Skeleton"
+        }
+      ],
+      "assertions": {
+        "min_sacrifices": 3,
+        "min_reanimations": 2,
+        "reanimated_cards": [
+          "Reassembling Skeleton"
+        ],
+        "min_triggers_from": {
+          "Pitiless Plunderer": 3,
+          "Blood Artist": 3,
+          "Zulaport Cutthroat": 3
+        },
+        "max_opponent_life": 0,
+        "player_won": true
+      }
+    },
+    {
+      "name": "reanimate_archon_of_cruelty",
+      "description": "One-mana Reanimate returns Archon of Cruelty from the graveyard; its ETB makes the opponent sacrifice, discard and lose 3 while we draw and gain 3.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 206,
+      "after_actions": "pass",
+      "state": [
+        "turn=3",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=40",
+        "p1life=40",
+        "p0battlefield=Swamp",
+        "p0graveyard=Archon of Cruelty",
+        "p0hand=Reanimate",
+        "p0library=Swamp;Plains;Mountain;Swamp;Plains;Mountain",
+        "p1battlefield=Wall of Denial",
+        "p1graveyard=",
+        "p1hand=Wastes",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "actions": [
+        {
+          "type": "cast",
+          "card": "Reanimate",
+          "target": "Archon of Cruelty"
+        }
+      ],
+      "assertions": {
+        "min_reanimations": 1,
+        "reanimated_cards": [
+          "Archon of Cruelty"
+        ],
+        "min_triggers_from": {
+          "Archon of Cruelty": 1
+        },
+        "cards_on_battlefield": [
+          "Archon of Cruelty"
+        ],
+        "cards_not_on_battlefield": [
+          "Wall of Denial"
+        ],
+        "min_opponent_life_lost": 3,
+        "min_player_life": 35
+      }
+    },
+    {
+      "name": "living_death_mass_reanimation_drain",
+      "description": "Living Death returns Gray Merchant of Asphodel, Syr Konrad and Grave Titan at once; Gray Merchant drains for the full black devotion of the returned board. (Living Death routes cards graveyard -> exile -> battlefield, so the proof asserts final board state and triggers rather than the GY->BF counter.)",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 207,
+      "after_actions": "pass",
+      "state": [
+        "turn=6",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=40",
+        "p1life=40",
+        "p0battlefield=Swamp;Swamp;Swamp;Swamp;Swamp",
+        "p0graveyard=Gray Merchant of Asphodel;Syr Konrad, the Grim;Grave Titan",
+        "p0hand=Living Death",
+        "p0library=Swamp;Plains;Mountain;Swamp;Plains;Mountain",
+        "p1battlefield=Wall of Denial",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "actions": [
+        {
+          "type": "cast",
+          "card": "Living Death"
+        }
+      ],
+      "assertions": {
+        "min_triggers_from": {
+          "Gray Merchant of Asphodel": 1,
+          "Grave Titan": 1
+        },
+        "cards_on_battlefield": [
+          "Gray Merchant of Asphodel",
+          "Syr Konrad, the Grim",
+          "Grave Titan"
+        ],
+        "cards_not_on_battlefield": [
+          "Wall of Denial"
+        ],
+        "min_opponent_life_lost": 6
+      }
+    }
+  ]
+}

@@ -1,0 +1,376 @@
+namespace blood_forge
+
+// =============================================================================
+// Blood Forge Engine CLI Entrypoint
+// Commands: validate | scenario | simulate | bench
+// =============================================================================
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("Usage: blood_forge <validate|scenario|simulate|bench> [options]")
+        return 2u8
+    }
+    let cmd = args[0]
+    let forge_dir: str = ".tools/forge"
+    let deck_path: str = ""
+    let decks: Vec<str> = []
+    let suite_path: str = ""
+    let format_name: str = "Commander"
+    let out_path: str = ""
+    let games_n: u32 = 4u32
+    let seed: i64 = 1000i64
+    let max_turns: u32 = 25u32
+    let iters: u64 = 100u64
+    let full_db: bool = false
+    let verify_traits: bool = false
+    let verify_memo: bool = false
+    let use_fast_index: bool = true
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--forge-dir" && i + 1u64 < args.len() {
+            forge_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--deck" && i + 1u64 < args.len() {
+            deck_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--decks" {
+            i += 1u64
+            while i < args.len() && !args[i].starts_with("--") {
+                decks.push(args[i].clone())
+                i += 1u64
+            }
+        } else if a == "--suite" && i + 1u64 < args.len() {
+            suite_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--format" && i + 1u64 < args.len() {
+            format_name = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--out" && i + 1u64 < args.len() {
+            out_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--games" && i + 1u64 < args.len() {
+            games_n = (std.num.parse_u64(args[i + 1u64]) ?? 4u64).to_u32()
+            i += 2u64
+        } else if a == "--seed" && i + 1u64 < args.len() {
+            seed = std.num.parse_i64(args[i + 1u64]) ?? 1000i64
+            i += 2u64
+        } else if a == "--max-turns" && i + 1u64 < args.len() {
+            max_turns = (std.num.parse_u64(args[i + 1u64]) ?? 25u64).to_u32()
+            i += 2u64
+        } else if a == "--iters" && i + 1u64 < args.len() {
+            iters = std.num.parse_u64(args[i + 1u64]) ?? 100u64
+            i += 2u64
+        } else if a == "--full-db" {
+            full_db = true
+            i += 1u64
+        } else if a == "--verify" {
+            verify_traits = true
+            verify_memo = true
+            i += 1u64
+        } else if a == "--verify-memo" {
+            verify_memo = true
+            i += 1u64
+        } else if a == "--no-fast-index" {
+            use_fast_index = false
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    if cmd == "validate" {
+        return run_cmd_validate(forge_dir, deck_path, format_name, out_path, full_db)
+    }
+    if cmd == "scenario" {
+        return run_cmd_scenario(forge_dir, suite_path, out_path, verify_traits, verify_memo, use_fast_index)
+    }
+    if cmd == "simulate" {
+        let s_opts = SimRunOpts {
+            is_commander: ascii_eq_ignore_case(format_name, "Commander"),
+            verify_traits,
+            verify_memo,
+            use_fast_index,
+        }
+        return run_cmd_simulate(forge_dir, decks, format_name, games_n, seed, max_turns, out_path, s_opts)
+    }
+    if cmd == "bench" {
+        let b_opts = SimRunOpts {
+            is_commander: true,
+            verify_traits,
+            verify_memo,
+            use_fast_index,
+        }
+        return provide { std.tasks.PoolTasks } {
+            run_cmd_bench(forge_dir, suite_path, decks, iters, games_n, seed, max_turns, b_opts)
+        }
+    }
+
+    std.sys.Stdio.eprintln("Unknown command: $cmd")
+    2u8
+}
+
+priv fn emit_output(json_out: str, out_path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !out_path.is_empty() {
+        std.sys.write_text(out_path, json_out)?
+    } else {
+        std.sys.Stdio.write_out(json_out)?
+    }
+}
+
+priv fn run_cmd_validate(
+    forge_dir: str,
+    deck_path: str,
+    format_name: str,
+    out_path: str,
+    full_db: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let db = CardDb.open(forge_dir)?
+        if full_db {
+            let _ = db.load_all()?
+        }
+        let banlist = load_commander_banlist(forge_dir)
+        let deck = load_dck_file(deck_path)?
+        let res = validate_deck(mut db, deck, format_name, banlist)?
+        let json_out = validate_result_to_json(res)
+        emit_output(json_out, out_path)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("IO error during validate"); 1u8 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("Malformed UTF-8 during validate"); 1u8 }
+        ZipError { message } => { std.sys.Stdio.eprintln("Zip error: $message"); 1u8 }
+    }
+}
+
+priv fn run_cmd_scenario(
+    forge_dir: str,
+    suite_path: str,
+    out_path: str,
+    verify_traits: bool,
+    verify_memo: bool,
+    use_fast_index: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let db = CardDb.open(forge_dir)?
+        let raw = std.sys.Fs.read_text(suite_path)?
+        let suite = parse_scenario_suite_json(raw)?
+        let sr = run_scenario_suite_opts(mut db, suite, verify_traits, verify_memo, use_fast_index)?
+        let json_out = suite_result_to_json(sr)
+        emit_output(json_out, out_path)?
+        if sr.failed == 0u64 { 0u8 } else { 1u8 }
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("IO error during scenario"); 1u8 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("Malformed UTF-8 during scenario"); 1u8 }
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("JSON parse error during scenario"); 1u8 }
+        ZipError { message } => { std.sys.Stdio.eprintln("Zip error: $message"); 1u8 }
+    }
+}
+
+priv fn run_cmd_simulate(
+    forge_dir: str,
+    deck_paths: Vec<str>,
+    format_name: str,
+    games_n: u32,
+    base_seed: i64,
+    max_rounds: u32,
+    out_path: str,
+    s_opts: SimRunOpts,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if deck_paths.len() < 2u64 {
+        std.sys.Stdio.eprintln("simulate requires at least 2 decks via --decks")
+        return 2u8
+    }
+    try {
+        let db = CardDb.open(forge_dir)?
+        let resolved: Vec<ResolvedDeck> = []
+        let all_rules: Vec<CardRulesData> = []
+        let seats: Vec<str> = []
+        let i: u64 = 0u64
+        while i < deck_paths.len() {
+            let d = load_dck_file(deck_paths[i])?
+            let rd = resolve_deck_cards(mut db, d, (i + 1u64).to_u32())?
+            seats.push(rd.label.clone())
+            for c in rd.commanders { all_rules.push(c.clone()) }
+            for c in rd.main { all_rules.push(c.clone()) }
+            resolved.push(move rd)
+            i += 1u64
+        }
+        let tokens = db.preload_tokens(all_rules)
+        let hooks = FastHooks.configure_for_cards(all_rules)
+        let results: Vec<SimGameResult> = []
+        let g_idx: u32 = 0u32
+        while g_idx < games_n {
+            let g_res = run_one_sim_game_opts(
+                tokens,
+                resolved,
+                s_opts,
+                g_idx + 1u32,
+                base_seed + g_idx.to_i64(),
+                max_rounds,
+                hooks,
+            )
+            results.push(move g_res)
+            g_idx += 1u32
+        }
+        let json_out = sim_results_to_json(format_name, games_n, base_seed, max_rounds, seats, results)
+        emit_output(json_out, out_path)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("IO error during simulate"); 1u8 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("Malformed UTF-8 during simulate"); 1u8 }
+        ZipError { message } => { std.sys.Stdio.eprintln("Zip error: $message"); 1u8 }
+    }
+}
+
+priv fn run_cmd_bench(
+    forge_dir: str,
+    suite_path: str,
+    deck_paths: Vec<str>,
+    iters: u64,
+    games_n: u32,
+    base_seed: i64,
+    max_rounds: u32,
+    b_opts: SimRunOpts,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        let out = std.bytes.Bytes.with_capacity(4096u64)
+        out.push_str("{\n")
+
+        // 1. Full 34,495-card DB load from cardsfolder.zip
+        let t_db0 = std.perf.now_ns()
+        let db = CardDb.open(forge_dir)?
+        let total_loaded = db.load_all()?
+        let dt_db_ms = (std.perf.now_ns() - t_db0) / 1_000_000u64
+        out.push_str("  \"full_db_cards\": "); out.push_u64(total_loaded); out.push_str(",\n")
+        out.push_str("  \"full_db_load_ms\": "); out.push_u64(dt_db_ms); out.push_str(",\n")
+
+        // 2. Warm in-process deck validation x iters
+        let banlist = load_commander_banlist(forge_dir)
+        let val_deck_path = if !deck_paths.is_empty() { deck_paths[0].clone() } else { "decks/caesar_bracket3.dck" }
+        let raw_dck = std.sys.Fs.read_text(val_deck_path)?
+        let t_val0 = std.perf.now_ns()
+        let val_ok_count: u64 = 0u64
+        let vi: u64 = 0u64
+        while vi < iters {
+            let dk = parse_dck_text(raw_dck, val_deck_path)
+            let vr = validate_deck(mut db, dk, "Commander", banlist)?
+            if vr.valid { val_ok_count += 1u64 }
+            vi += 1u64
+        }
+        let dt_val_us = (std.perf.now_ns() - t_val0) / 1000u64
+        out.push_str("  \"validate_iters\": "); out.push_u64(iters); out.push_str(",\n")
+        out.push_str("  \"validate_total_us\": "); out.push_u64(dt_val_us); out.push_str(",\n")
+        out.push_str("  \"validate_ok\": "); out.push_u64(val_ok_count); out.push_str(",\n")
+
+        // 3. Warm in-process full-rules scenario suite(s) x iters (comma-separated paths supported)
+        let sp_raw = if !suite_path.is_empty() { suite_path } else { "scenarios/mardu_sac_mechanics.json" }
+        let sp_list = sp_raw.split(",")
+        let suites: Vec<ScenarioSuite> = []
+        for s_item in sp_list {
+            let st = s_item.trim()
+            if !st.is_empty() {
+                let raw_suite = std.sys.Fs.read_text(st)?
+                suites.push(parse_scenario_suite_json(raw_suite)?)
+            }
+        }
+        let t_sc0 = std.perf.now_ns()
+        let sc_pass_total: u64 = 0u64
+        let si: u64 = 0u64
+        while si < iters {
+            for suite in suites {
+                let sr = run_scenario_suite(mut db, suite)?
+                sc_pass_total += sr.passed
+            }
+            si += 1u64
+        }
+        let dt_sc_us = (std.perf.now_ns() - t_sc0) / 1000u64
+        out.push_str("  \"scenario_iters\": "); out.push_u64(iters); out.push_str(",\n")
+        out.push_str("  \"scenario_total_us\": "); out.push_u64(dt_sc_us); out.push_str(",\n")
+        out.push_str("  \"scenario_passed_total\": "); out.push_u64(sc_pass_total); out.push_str(",\n")
+
+        // 4. Warm in-process Commander simulation x games_n (2-player Goldfish OR 4-player Pod!)
+        let use_decks: Vec<str> = if deck_paths.len() >= 2u64 {
+            deck_paths.clone()
+        } else {
+            ["decks/caesar_bracket3.dck", "decks/benchmarks/Goldfish_Dummy.dck"]
+        }
+        let resolved: Vec<ResolvedDeck> = []
+        let all_rules: Vec<CardRulesData> = []
+        let di: u64 = 0u64
+        while di < use_decks.len() {
+            let rd = resolve_deck_cards(mut db, load_dck_file(use_decks[di])?, (di + 1u64).to_u32())?
+            for c in rd.commanders { all_rules.push(c.clone()) }
+            for c in rd.main { all_rules.push(c.clone()) }
+            resolved.push(move rd)
+            di += 1u64
+        }
+        let tokens = db.preload_tokens(all_rules)
+        let hooks = FastHooks.configure_for_cards(all_rules)
+
+        // 4a. Single-threaded warm simulation
+        let t_sim0 = std.perf.now_ns()
+        let sim_wins: u64 = 0u64
+        let total_turns: u64 = 0u64
+        let t_vchk: u64 = 0u64
+        let t_vmis: u64 = 0u64
+        let m_vchk: u64 = 0u64
+        let m_vmis: u64 = 0u64
+        let m_hits: u64 = 0u64
+        let m_miss: u64 = 0u64
+        let gi: u32 = 0u32
+        while gi < games_n {
+            let gr = run_one_sim_game_opts(tokens, resolved, b_opts, gi + 1u32, base_seed + gi.to_i64(), max_rounds, hooks)
+            if !gr.is_draw { sim_wins += 1u64 }
+            total_turns += gr.turns.to_u64()
+            t_vchk += gr.trait_verify_checks
+            t_vmis += gr.trait_verify_mismatches
+            m_vchk += gr.memo_verify_checks
+            m_vmis += gr.memo_verify_mismatches
+            m_hits += gr.memo_hits
+            m_miss += gr.memo_misses
+            gi += 1u32
+        }
+        let dt_sim_us = (std.perf.now_ns() - t_sim0) / 1000u64
+
+        // 4b. Multi-threaded PoolTasks parallel simulation (4 cores on steel)
+        let t_par0 = std.perf.now_ns()
+        let par_results = run_sim_batch_parallel(tokens, resolved, b_opts, games_n, base_seed, max_rounds, hooks)
+        let dt_par_us = (std.perf.now_ns() - t_par0) / 1000u64
+        let par_wins: u64 = 0u64
+        let par_turns: u64 = 0u64
+        for pr in par_results {
+            if !pr.is_draw { par_wins += 1u64 }
+            par_turns += pr.turns.to_u64()
+        }
+
+        out.push_str("  \"sim_games\": "); out.push_u64(games_n.to_u64()); out.push_str(",\n")
+        out.push_str("  \"sim_1t_total_us\": "); out.push_u64(dt_sim_us); out.push_str(",\n")
+        out.push_str("  \"sim_par_total_us\": "); out.push_u64(dt_par_us); out.push_str(",\n")
+        out.push_str("  \"sim_decisive\": "); out.push_u64(sim_wins); out.push_str(",\n")
+        out.push_str("  \"sim_par_decisive\": "); out.push_u64(par_wins); out.push_str(",\n")
+        out.push_str("  \"sim_total_rounds\": "); out.push_u64(total_turns); out.push_str(",\n")
+        out.push_str("  \"sim_par_total_rounds\": "); out.push_u64(par_turns); out.push_str(",\n")
+        out.push_str("  \"trait_verify_checks\": "); out.push_u64(t_vchk); out.push_str(",\n")
+        out.push_str("  \"trait_verify_mismatches\": "); out.push_u64(t_vmis); out.push_str(",\n")
+        out.push_str("  \"memo_verify_checks\": "); out.push_u64(m_vchk); out.push_str(",\n")
+        out.push_str("  \"memo_verify_mismatches\": "); out.push_u64(m_vmis); out.push_str(",\n")
+        out.push_str("  \"combat_memo_hits\": "); out.push_u64(m_hits); out.push_str(",\n")
+        out.push_str("  \"combat_memo_misses\": "); out.push_u64(m_miss); out.push_str(",\n")
+
+        // 5. Hot-path kernel benchmarks
+        let k_iters: u64 = if iters > 0u64 { iters * 200u64 } else { 20_000u64 }
+        let k_json = bench_kernels(k_iters)
+        out.push_str("  \"kernels\": "); out.push_str(k_json.trim()); out.push_str("\n}\n")
+
+        std.sys.Stdio.write_out(out.to_str() ?? "")?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("IO error during bench"); 1u8 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("Malformed UTF-8 during bench"); 1u8 }
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("JSON parse error during bench"); 1u8 }
+        ZipError { message } => { std.sys.Stdio.eprintln("Zip error: $message"); 1u8 }
+    }
+}

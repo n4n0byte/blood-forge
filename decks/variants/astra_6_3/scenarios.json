@@ -1,0 +1,183 @@
+{
+  "name": "Last Laugh",
+  "scenarios": [
+    {
+      "name": "raid_at_three",
+      "description": "First attack grows Alesha to three power and returns Warren Soultrader at end step.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 401,
+      "state": [
+        "turn=5",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=20",
+        "p1life=40",
+        "p0battlefield=Alesha, Who Laughs at Fate",
+        "p0graveyard=Warren Soultrader",
+        "p0hand=",
+        "p0library=Swamp;Swamp;Swamp;Swamp;Swamp;Mountain",
+        "p1battlefield=",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "assertions": {
+        "min_reanimations": 1,
+        "reanimated_cards": [
+          "Warren Soultrader"
+        ],
+        "min_triggers_from": {
+          "Alesha, Who Laughs at Fate": 2
+        },
+        "min_opponent_life_lost": 3,
+        "cards_on_battlefield": [
+          "Warren Soultrader"
+        ]
+      }
+    },
+    {
+      "name": "raid_rejects_four",
+      "description": "The low-power, four-mana Plunderer is outside the first attack raid limit.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 402,
+      "state": [
+        "turn=5",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=20",
+        "p1life=40",
+        "p0battlefield=Alesha, Who Laughs at Fate",
+        "p0graveyard=Pitiless Plunderer",
+        "p0hand=",
+        "p0library=Swamp;Swamp;Swamp;Swamp;Swamp;Mountain",
+        "p1battlefield=",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "assertions": {
+        "max_reanimations": 0,
+        "min_opponent_life_lost": 3,
+        "cards_in_graveyard": [
+          "Pitiless Plunderer"
+        ],
+        "cards_not_on_battlefield": [
+          "Pitiless Plunderer"
+        ]
+      }
+    },
+    {
+      "name": "soultrader_lethal",
+      "description": "Soultrader and Plunderer make two Treasures per Skeleton sacrifice. With no lands, return Skeleton twice and drain three through blockers.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 403,
+      "state": [
+        "turn=5",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=20",
+        "p1life=3",
+        "p0battlefield=Warren Soultrader;Reassembling Skeleton;Pitiless Plunderer;Zulaport Cutthroat",
+        "p0graveyard=",
+        "p0hand=",
+        "p0library=Swamp;Swamp;Swamp;Swamp;Swamp;Mountain",
+        "p1battlefield=Wall of Denial;Wall of Denial;Wall of Denial",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "assertions": {
+        "min_sacrifices": 7,
+        "min_triggers_from": {
+          "Zulaport Cutthroat": 3,
+          "Pitiless Plunderer": 2
+        },
+        "player_won": true,
+        "max_opponent_life": 0,
+        "min_reanimations": 2
+      },
+      "actions": [
+        {
+          "type": "activate",
+          "card": "Warren Soultrader",
+          "sacrifice": "Reassembling Skeleton"
+        },
+        {
+          "type": "activate",
+          "card": "Reassembling Skeleton"
+        },
+        {
+          "type": "activate",
+          "card": "Warren Soultrader",
+          "sacrifice": "Reassembling Skeleton"
+        },
+        {
+          "type": "activate",
+          "card": "Reassembling Skeleton"
+        },
+        {
+          "type": "activate",
+          "card": "Warren Soultrader",
+          "sacrifice": "Reassembling Skeleton"
+        }
+      ],
+      "after_actions": "pass"
+    },
+    {
+      "name": "skeleton_double_drain",
+      "description": "Sacrifice Skeleton, return it for 1B and sacrifice it again to deal four through blockers.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 404,
+      "state": [
+        "turn=5",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=20",
+        "p1life=4",
+        "p0battlefield=Carrion Feeder;Blood Artist;Zulaport Cutthroat;Reassembling Skeleton;Swamp;Mountain",
+        "p0graveyard=",
+        "p0hand=",
+        "p0library=Swamp;Swamp;Swamp;Swamp;Swamp;Mountain",
+        "p1battlefield=Wall of Denial;Wall of Denial;Wall of Denial",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "assertions": {
+        "min_sacrifices": 2,
+        "min_reanimations": 1,
+        "min_triggers_from": {
+          "Blood Artist": 2,
+          "Zulaport Cutthroat": 2
+        },
+        "player_won": true,
+        "max_opponent_life": 0
+      },
+      "actions": [
+        {
+          "type": "activate",
+          "card": "Carrion Feeder",
+          "sacrifice": "Reassembling Skeleton"
+        },
+        {
+          "type": "activate",
+          "card": "Reassembling Skeleton"
+        },
+        {
+          "type": "activate",
+          "card": "Carrion Feeder",
+          "sacrifice": "Reassembling Skeleton"
+        }
+      ],
+      "after_actions": "pass"
+    }
+  ]
+}

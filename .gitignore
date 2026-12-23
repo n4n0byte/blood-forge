@@ -1,0 +1,11 @@
+# Blood build artifacts & compiled binary
+blood_forge/.blood/
+target_blood_forge
+
+# Forge 2.0.16 card/token/format data (fetched via scripts/setup_forge_data.sh)
+.tools/
+
+# OS & editor junk
+.DS_Store
+*.log
+*.swp

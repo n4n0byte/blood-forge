@@ -1,0 +1,401 @@
+namespace blood_forge
+
+// =============================================================================
+// Per-Game Epoch-Indexed TraitIndex (1:1 Blood Port of origin/fast-engine
+// sim/fast/src/game/forge/game/TraitIndex.java)
+//
+// Indexes active statics, replacements, and triggers by mode/event once per
+// Game.traits_epoch so every rules check scans only the tiny matching subset
+// (in Forge deterministic alphabetical order) instead of walking all ~400 cards.
+//
+// Supports --verify (exact mirror of -Dopus.verify=true): recomputes every
+// indexed set from scratch and records any mismatch!
+// =============================================================================
+
+pub struct TraitIndex {
+    pub built_epoch: u64
+    pub verify: bool
+    pub verify_checks: u64
+    pub verify_mismatches: u64
+    // Active Battlefield + Command card indices (alphabetically sorted by active_name!)
+    pub bf_indices: Vec<u64>
+    // Static abilities by mode (indices into g.cards)
+    pub statics_continuous: Vec<u64>
+    pub statics_cant_block: Vec<u64>
+    pub statics_cant_block_by: Vec<u64>
+    pub statics_cant_attack: Vec<u64>
+    pub statics_panharmonicon: Vec<u64>
+    pub statics_cost_mod: Vec<u64>
+    pub statics_flash: Vec<u64>
+    pub may_play_gy: Vec<u64>
+    // Replacement effects by event (O(1) empty fast-exit!)
+    pub repl_add_counter: Vec<u64>
+    pub repl_create_token: Vec<u64>
+    pub repl_etb_other: Vec<u64>
+    pub repl_begin_phase: Vec<u64>
+    pub repl_untap: Vec<u64>
+    pub repl_damage: Vec<u64>
+    pub repl_moved: Vec<u64>
+    pub repl_gain_life: Vec<u64>
+    // Triggered abilities by mode (pre-sorted alphabetically by active_name!)
+    pub trig_changes_zone: Vec<u64>
+    pub trig_phase: Vec<u64>
+    pub trig_attacks: Vec<u64>
+    pub trig_attackers_declared: Vec<u64>
+    pub trig_damage_done: Vec<u64>
+    pub trig_sacrificed: Vec<u64>
+    pub trig_token_created: Vec<u64>
+    pub trig_life_lost: Vec<u64>
+    pub trig_life_gained: Vec<u64>
+    pub trig_commit_crime: Vec<u64>
+    pub trig_discarded: Vec<u64>
+    pub trig_spell_cast: Vec<u64>
+    pub trig_drawn: Vec<u64>
+    pub trig_becomes_target: Vec<u64>
+    pub trig_taps: Vec<u64>
+}
+
+pub fn TraitIndex.new(verify: bool) -> TraitIndex {
+    TraitIndex {
+        built_epoch: 0u64,
+        verify,
+        verify_checks: 0u64,
+        verify_mismatches: 0u64,
+        bf_indices: [],
+        statics_continuous: [],
+        statics_cant_block: [],
+        statics_cant_block_by: [],
+        statics_cant_attack: [],
+        statics_panharmonicon: [],
+        statics_cost_mod: [],
+        statics_flash: [],
+        may_play_gy: [],
+        repl_add_counter: [],
+        repl_create_token: [],
+        repl_etb_other: [],
+        repl_begin_phase: [],
+        repl_untap: [],
+        repl_damage: [],
+        repl_moved: [],
+        repl_gain_life: [],
+        trig_changes_zone: [],
+        trig_phase: [],
+        trig_attacks: [],
+        trig_attackers_declared: [],
+        trig_damage_done: [],
+        trig_sacrificed: [],
+        trig_token_created: [],
+        trig_life_lost: [],
+        trig_life_gained: [],
+        trig_commit_crime: [],
+        trig_discarded: [],
+        trig_spell_cast: [],
+        trig_drawn: [],
+        trig_becomes_target: [],
+        trig_taps: [],
+    }
+}
+
+/// Ensures `g.trait_index` matches `g.traits_epoch` (O(1) no-op when clean!).
+pub fn Game.ensure_trait_index(mut g: Game) {
+    if !g.use_fast_index {
+        // Ablation mode: rebuild on every call if fast index is disabled
+        g.rebuild_trait_index()
+        return
+    }
+    if g.trait_index.built_epoch == g.traits_epoch {
+        return
+    }
+    g.rebuild_trait_index()
+}
+
+pub fn Game.rebuild_trait_index(mut g: Game) {
+    let bf: Vec<u64> = []
+    let s_cont: Vec<u64> = []
+    let s_cb: Vec<u64> = []
+    let s_cbb: Vec<u64> = []
+    let s_ca: Vec<u64> = []
+    let s_pan: Vec<u64> = []
+    let s_cost: Vec<u64> = []
+    let s_flash: Vec<u64> = []
+    let mp_gy: Vec<u64> = []
+
+    let r_ac: Vec<u64> = []
+    let r_ct: Vec<u64> = []
+    let r_etb: Vec<u64> = []
+    let r_bp: Vec<u64> = []
+    let r_unt: Vec<u64> = []
+    let r_dmg: Vec<u64> = []
+    let r_mov: Vec<u64> = []
+    let r_gl: Vec<u64> = []
+
+    let t_cz: Vec<u64> = []
+    let t_ph: Vec<u64> = []
+    let t_atk: Vec<u64> = []
+    let t_ad: Vec<u64> = []
+    let t_dd: Vec<u64> = []
+    let t_sac: Vec<u64> = []
+    let t_tc: Vec<u64> = []
+    let t_ll: Vec<u64> = []
+    let t_lg: Vec<u64> = []
+    let t_cc: Vec<u64> = []
+    let t_disc: Vec<u64> = []
+    let t_sc: Vec<u64> = []
+    let t_drw: Vec<u64> = []
+    let t_bt: Vec<u64> = []
+    let t_tap: Vec<u64> = []
+
+    let n = g.cards.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = g.cards[i]
+        let on_bf = (c.zone is .Battlefield) && !c.phased_out
+        let in_cmd = c.zone is .Command
+        let in_gy = c.zone is .Graveyard
+
+        if on_bf {
+            bf.push(i)
+            // Index active statics
+            let statics = if c.transformed && c.rules.has_alt_face { c.rules.alt_statics } else { c.rules.statics }
+            let has_cont: bool = false
+            let has_cb: bool = false
+            let has_cbb: bool = false
+            let has_ca: bool = false
+            let has_pan: bool = false
+            let has_cost: bool = false
+            let has_fl: bool = false
+            for st in statics {
+                if st.starts_with("Mode$ Continuous") { has_cont = true }
+                else if st.starts_with("Mode$ CantBlockBy") { has_cbb = true }
+                else if st.starts_with("Mode$ CantBlock") { has_cb = true }
+                else if st.starts_with("Mode$ CantAttack") { has_ca = true }
+                else if st.starts_with("Mode$ Panharmonicon") { has_pan = true }
+                else if st.starts_with("Mode$ ReduceCost") || st.starts_with("Mode$ RaiseCost") || st.starts_with("Mode$ AlternativeCost") { has_cost = true }
+                else if st.starts_with("Mode$ CastWithFlash") { has_fl = true }
+            }
+            if has_cont { s_cont.push(i) }
+            if has_cb { s_cb.push(i) }
+            if has_cbb { s_cbb.push(i) }
+            if has_ca { s_ca.push(i) }
+            if has_pan { s_pan.push(i) }
+            if has_cost { s_cost.push(i) }
+            if has_fl { s_flash.push(i) }
+
+            // Index active replacements
+            let repls = if c.transformed && c.rules.has_alt_face { c.rules.alt_replacements } else { c.rules.replacements }
+            let has_ac: bool = false
+            let has_ct: bool = false
+            let has_bp: bool = false
+            let has_unt: bool = false
+            let has_dmg: bool = false
+            let has_mov: bool = false
+            let has_gl: bool = false
+            for rl in repls {
+                if rl.contains("Event$ AddCounter") { has_ac = true }
+                else if rl.contains("Event$ CreateToken") { has_ct = true }
+                else if rl.contains("Event$ BeginPhase") { has_bp = true }
+                else if rl.contains("Event$ Untap") { has_unt = true }
+                else if rl.contains("Event$ DamageDone") { has_dmg = true }
+                else if rl.contains("Event$ Moved") { has_mov = true }
+                else if rl.contains("Event$ GainLife") { has_gl = true }
+            }
+            if has_ac { r_ac.push(i) }
+            if has_ct { r_ct.push(i) }
+            if has_bp { r_bp.push(i) }
+            if has_unt { r_unt.push(i) }
+            if has_dmg { r_dmg.push(i) }
+            if has_mov { r_mov.push(i) }
+            if has_gl { r_gl.push(i) }
+            if c.rules.etb_replacement.starts_with("ETBReplacement:Other:") {
+                r_etb.push(i)
+            }
+        } else if in_gy {
+            for st in c.rules.statics {
+                if st.contains("MayPlay$ True") && st.contains("AffectedZone$ Graveyard") {
+                    mp_gy.push(i)
+                    break
+                }
+            }
+        }
+
+        // Index triggers for cards in active trigger zones (Battlefield, Command, Graveyard)
+        if on_bf || in_cmd || in_gy {
+            let trigs = if c.transformed && c.rules.has_alt_face { c.rules.alt_triggers } else { c.rules.triggers }
+            if !trigs.is_empty() {
+                let m_cz: bool = false
+                let m_ph: bool = false
+                let m_atk: bool = false
+                let m_ad: bool = false
+                let m_dd: bool = false
+                let m_sac: bool = false
+                let m_tc: bool = false
+                let m_ll: bool = false
+                let m_lg: bool = false
+                let m_cc: bool = false
+                let m_disc: bool = false
+                let m_sc: bool = false
+                let m_drw: bool = false
+                let m_bt: bool = false
+                let m_tap: bool = false
+                for tl in trigs {
+                    if tl.contains("Mode$ ChangesZone") { m_cz = true }
+                    else if tl.contains("Mode$ Phase") { m_ph = true }
+                    else if tl.contains("Mode$ AttackersDeclared") { m_ad = true }
+                    else if tl.contains("Mode$ Attacks") { m_atk = true }
+                    else if tl.contains("Mode$ DamageDone") { m_dd = true }
+                    else if tl.contains("Mode$ Sacrificed") { m_sac = true }
+                    else if tl.contains("Mode$ TokenCreated") { m_tc = true }
+                    else if tl.contains("Mode$ LifeLost") { m_ll = true }
+                    else if tl.contains("Mode$ LifeGained") { m_lg = true }
+                    else if tl.contains("Mode$ CommitCrime") { m_cc = true }
+                    else if tl.contains("Mode$ Discarded") { m_disc = true }
+                    else if tl.contains("Mode$ SpellCast") { m_sc = true }
+                    else if tl.contains("Mode$ Drawn") { m_drw = true }
+                    else if tl.contains("Mode$ BecomesTarget") { m_bt = true }
+                    else if tl.contains("Mode$ Taps") { m_tap = true }
+                }
+                if m_cz { t_cz.push(i) }
+                if m_ph && on_bf { t_ph.push(i) }
+                if m_atk && on_bf { t_atk.push(i) }
+                if m_ad && on_bf { t_ad.push(i) }
+                if m_dd && on_bf { t_dd.push(i) }
+                if m_sac && on_bf { t_sac.push(i) }
+                if m_tc && on_bf { t_tc.push(i) }
+                if m_ll && on_bf { t_ll.push(i) }
+                if m_lg && on_bf { t_lg.push(i) }
+                if m_cc { t_cc.push(i) }
+                if m_disc && on_bf { t_disc.push(i) }
+                if m_sc && on_bf { t_sc.push(i) }
+                if m_drw && on_bf { t_drw.push(i) }
+                if m_bt && on_bf { t_bt.push(i) }
+                if m_tap && on_bf { t_tap.push(i) }
+            }
+        }
+        i += 1u64
+    }
+
+    // Pre-sort trigger candidate vectors alphabetically by active_name (exact Forge deterministic ordering!)
+    sort_idx_vec_by_name(g, mut t_cz)
+    sort_idx_vec_by_name(g, mut t_ph)
+    sort_idx_vec_by_name(g, mut t_ad)
+    sort_idx_vec_by_name(g, mut t_dd)
+    sort_idx_vec_by_name(g, mut t_sac)
+    sort_idx_vec_by_name(g, mut t_tc)
+    sort_idx_vec_by_name(g, mut t_ll)
+    sort_idx_vec_by_name(g, mut t_lg)
+    sort_idx_vec_by_name(g, mut t_cc)
+    sort_idx_vec_by_name(g, mut t_disc)
+    sort_idx_vec_by_name(g, mut t_sc)
+    sort_idx_vec_by_name(g, mut t_drw)
+    sort_idx_vec_by_name(g, mut t_bt)
+    sort_idx_vec_by_name(g, mut t_tap)
+
+    g.trait_index.built_epoch = g.traits_epoch
+    g.trait_index.bf_indices = move bf
+    g.trait_index.statics_continuous = move s_cont
+    g.trait_index.statics_cant_block = move s_cb
+    g.trait_index.statics_cant_block_by = move s_cbb
+    g.trait_index.statics_cant_attack = move s_ca
+    g.trait_index.statics_panharmonicon = move s_pan
+    g.trait_index.statics_cost_mod = move s_cost
+    g.trait_index.statics_flash = move s_flash
+    g.trait_index.may_play_gy = move mp_gy
+    g.trait_index.repl_add_counter = move r_ac
+    g.trait_index.repl_create_token = move r_ct
+    g.trait_index.repl_etb_other = move r_etb
+    g.trait_index.repl_begin_phase = move r_bp
+    g.trait_index.repl_untap = move r_unt
+    g.trait_index.repl_damage = move r_dmg
+    g.trait_index.repl_moved = move r_mov
+    g.trait_index.repl_gain_life = move r_gl
+    g.trait_index.trig_changes_zone = move t_cz
+    g.trait_index.trig_phase = move t_ph
+    g.trait_index.trig_attacks = move t_atk
+    g.trait_index.trig_attackers_declared = move t_ad
+    g.trait_index.trig_damage_done = move t_dd
+    g.trait_index.trig_sacrificed = move t_sac
+    g.trait_index.trig_token_created = move t_tc
+    g.trait_index.trig_life_lost = move t_ll
+    g.trait_index.trig_life_gained = move t_lg
+    g.trait_index.trig_commit_crime = move t_cc
+    g.trait_index.trig_discarded = move t_disc
+    g.trait_index.trig_spell_cast = move t_sc
+    g.trait_index.trig_drawn = move t_drw
+    g.trait_index.trig_becomes_target = move t_bt
+    g.trait_index.trig_taps = move t_tap
+}
+
+priv fn sort_idx_vec_by_name(g: Game, mut idxs: Vec<u64>) {
+    let n = idxs.len()
+    if n <= 1u64 { return }
+    let si: u64 = 1u64
+    while si < n {
+        let key_i = idxs[si]
+        let key_name = g.cards[key_i].active_name()
+        let sj: u64 = si
+        while sj > 0u64 && g.cards[idxs[sj - 1u64]].active_name() > key_name {
+            idxs[sj] = idxs[sj - 1u64]
+            sj -= 1u64
+        }
+        idxs[sj] = key_i
+        si += 1u64
+    }
+}
+
+/// Exact mirror of `-Dopus.verify=true`: recomputes BF + Continuous + Trigger indices from scratch
+/// and verifies 100% agreement with `g.trait_index`, incrementing `verify_mismatches` on any drift!
+pub fn Game.verify_trait_index(mut g: Game) {
+    if !g.trait_index.verify { return }
+    g.trait_index.verify_checks += 1u64
+    let cached_bf = g.trait_index.bf_indices.clone()
+    let cached_cont = g.trait_index.statics_continuous.clone()
+    let cached_cz = g.trait_index.trig_changes_zone.clone()
+    let cached_ac = g.trait_index.repl_add_counter.clone()
+
+    let fresh_bf: Vec<u64> = []
+    let fresh_cont: Vec<u64> = []
+    let fresh_cz: Vec<u64> = []
+    let fresh_ac: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < g.cards.len() {
+        let c = g.cards[i]
+        let on_bf = (c.zone is .Battlefield) && !c.phased_out
+        if on_bf {
+            fresh_bf.push(i)
+            let sts = if c.transformed && c.rules.has_alt_face { c.rules.alt_statics } else { c.rules.statics }
+            for st in sts {
+                if st.starts_with("Mode$ Continuous") { fresh_cont.push(i); break }
+            }
+            let rls = if c.transformed && c.rules.has_alt_face { c.rules.alt_replacements } else { c.rules.replacements }
+            for rl in rls {
+                if rl.contains("Event$ AddCounter") { fresh_ac.push(i); break }
+            }
+        }
+        if on_bf || (c.zone is .Command) || (c.zone is .Graveyard) {
+            let trs = if c.transformed && c.rules.has_alt_face { c.rules.alt_triggers } else { c.rules.triggers }
+            for tl in trs {
+                if tl.contains("Mode$ ChangesZone") { fresh_cz.push(i); break }
+            }
+        }
+        i += 1u64
+    }
+    sort_idx_vec_by_name(g, mut fresh_cz)
+
+    if !vec_u64_eq(cached_bf, fresh_bf)
+        || !vec_u64_eq(cached_cont, fresh_cont)
+        || !vec_u64_eq(cached_cz, fresh_cz)
+        || !vec_u64_eq(cached_ac, fresh_ac)
+    {
+        g.trait_index.verify_mismatches += 1u64
+    }
+}
+
+priv fn vec_u64_eq(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}

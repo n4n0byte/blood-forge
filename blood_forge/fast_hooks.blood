@@ -1,0 +1,412 @@
+namespace blood_forge
+
+// =============================================================================
+// 100%-rules-faithful Fast-Path Hooks (Blood equivalent of ForgeFastHooks.java
+// and OptimizeForgeClasses.java) + Complete Forge ValidCard/ValidTgts Matcher
+// =============================================================================
+
+@derive(Copy, Eq)
+pub struct FastHooks {
+    pub has_turn_phase_reversed: bool
+    pub has_cast_with_flash: bool
+    pub has_cant_prevent_damage: bool
+    pub has_assign_no_combat_damage: bool
+}
+
+/// Conservative defaults matching ForgeFastHooks.java (true unless configure_for_decks proves absence).
+pub fn FastHooks.conservative() -> FastHooks {
+    FastHooks {
+        has_turn_phase_reversed: true,
+        has_cast_with_flash: true,
+        has_cant_prevent_damage: true,
+        has_assign_no_combat_damage: true,
+    }
+}
+
+/// Scans all loaded deck cards once at batch/game startup to prove which rare global static
+/// ability modes cannot occur in any card (or face) of the match.
+pub fn FastHooks.configure_for_cards(cards: Vec<CardRulesData>) -> FastHooks {
+    let turn_rev: bool = false
+    let cast_flash: bool = false
+    let cant_prev: bool = false
+    let no_combat_dmg: bool = false
+
+    for c in cards {
+        let txt = c.raw_script
+        if !turn_rev && (txt.contains("TurnReversed") || txt.contains("PhaseReversed") || txt.contains("Reverse the turn order")) {
+            turn_rev = true
+        }
+        if !cast_flash && (txt.contains("CastWithFlash") || txt.contains("as though they had flash") || txt.contains("as though it had flash") || txt.contains("MayFlashSac")) {
+            cast_flash = true
+        }
+        if !cant_prev && (txt.contains("CantPreventDamage") || txt.contains("can't be prevented")) {
+            cant_prev = true
+        }
+        if !no_combat_dmg && (txt.contains("AssignNoCombatDamage") || txt.contains("assigns no combat damage")) {
+            no_combat_dmg = true
+        }
+    }
+
+    FastHooks {
+        has_turn_phase_reversed: turn_rev,
+        has_cast_with_flash: cast_flash,
+        has_cant_prevent_damage: cant_prev,
+        has_assign_no_combat_damage: no_combat_dmg,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ZoneKind {
+    Library
+    Hand
+    Battlefield
+    Graveyard
+    Exile
+    Stack
+    Command
+}
+
+/// Snapshot of card attributes used by O(1) fast_card_has_property (with LKI + continuous layer support).
+@derive(Copy, Eq)
+pub struct CardPropView {
+    pub id: u64
+    pub owner: u32
+    pub controller: u32
+    pub zone: ZoneKind
+    pub core_types: u32
+    pub supertypes: u16
+    pub power: i32
+    pub toughness: i32
+    pub cmc: u32
+    pub color_mask: u8
+    pub keywords_mask: u32
+    pub is_saga: bool
+    pub is_tapped: bool
+    pub is_token: bool
+    pub is_commander: bool
+    pub is_attacking: bool
+    pub is_blocking: bool
+    pub is_phased_out: bool
+    pub attacked_this_turn: bool
+    pub is_escaped: bool
+    pub attached_to_card: u64
+    pub is_remembered: bool
+    pub is_effect_source: bool
+}
+
+/// O(1) match fast-path equivalent to ForgeFastHooks.fastCardHasProperty().
+/// Returns 1 (true), 0 (false), or -1 (fall through to complex predicate evaluator).
+pub fn fast_card_has_property(
+    card: CardPropView,
+    property: str,
+    source_controller: u32,
+    source_id: u64,
+) -> i32 {
+    if card.is_phased_out { return -1i32 }
+    if property == "YouCtrl" {
+        return if card.controller == source_controller { 1i32 } else { 0i32 }
+    }
+    if property == "YouDontCtrl" || property == "OppCtrl" {
+        return if card.controller != source_controller { 1i32 } else { 0i32 }
+    }
+    if property == "YouOwn" {
+        return if card.owner == source_controller { 1i32 } else { 0i32 }
+    }
+    if property == "OppOwn" {
+        return if card.owner != source_controller { 1i32 } else { 0i32 }
+    }
+    if property == "Other" {
+        return if card.id != source_id { 1i32 } else { 0i32 }
+    }
+    if property == "Self" || property == "StrictlySelf" {
+        return if card.id == source_id { 1i32 } else { 0i32 }
+    }
+    if property == "Permanent" {
+        let perm = (card.core_types & (TYPE_LAND | TYPE_CREATURE | TYPE_ARTIFACT | TYPE_ENCHANTMENT | TYPE_PLANESWALKER | TYPE_BATTLE)) != 0u32
+        return if perm { 1i32 } else { 0i32 }
+    }
+    if property == "NonLand" {
+        return if (card.core_types & TYPE_LAND) == 0u32 { 1i32 } else { 0i32 }
+    }
+    if property == "Historic" {
+        let hist = ((card.core_types & TYPE_ARTIFACT) != 0u32) || ((card.supertypes & SUPER_LEGENDARY) != 0u16) || card.is_saga
+        return if hist { 1i32 } else { 0i32 }
+    }
+    if property == "tapped" {
+        return if card.is_tapped { 1i32 } else { 0i32 }
+    }
+    if property == "untapped" {
+        return if !card.is_tapped { 1i32 } else { 0i32 }
+    }
+    if property == "token" {
+        return if card.is_token { 1i32 } else { 0i32 }
+    }
+    if property == "nonToken" {
+        return if !card.is_token { 1i32 } else { 0i32 }
+    }
+    if property == "IsCommander" {
+        return if card.is_commander { 1i32 } else { 0i32 }
+    }
+    if property == "attacking" {
+        return if card.is_attacking { 1i32 } else { 0i32 }
+    }
+    if property == "blocking" {
+        return if card.is_blocking { 1i32 } else { 0i32 }
+    }
+    if property == "attackedThisTurn" {
+        return if card.attacked_this_turn { 1i32 } else { 0i32 }
+    }
+    if property == "escaped" {
+        return if card.is_escaped { 1i32 } else { 0i32 }
+    }
+    if property == "IsRemembered" {
+        return if card.is_remembered { 1i32 } else { 0i32 }
+    }
+    if property == "EffectSource" {
+        return if card.is_effect_source { 1i32 } else { 0i32 }
+    }
+    if property == "inZoneBattlefield" {
+        return if card.zone is .Battlefield { 1i32 } else { 0i32 }
+    }
+    if property == "inZoneGraveyard" {
+        return if card.zone is .Graveyard { 1i32 } else { 0i32 }
+    }
+    if property == "inZoneHand" {
+        return if card.zone is .Hand { 1i32 } else { 0i32 }
+    }
+    if property == "inZoneExile" {
+        return if card.zone is .Exile { 1i32 } else { 0i32 }
+    }
+    if property == "inZoneLibrary" {
+        return if card.zone is .Library { 1i32 } else { 0i32 }
+    }
+    if property == "inZoneCommand" {
+        return if card.zone is .Command { 1i32 } else { 0i32 }
+    }
+    if property == "inZoneStack" {
+        return if card.zone is .Stack { 1i32 } else { 0i32 }
+    }
+    if property == "Basic" {
+        return if (card.supertypes & SUPER_BASIC) != 0u16 { 1i32 } else { 0i32 }
+    }
+    if property == "Legendary" {
+        return if (card.supertypes & SUPER_LEGENDARY) != 0u16 { 1i32 } else { 0i32 }
+    }
+    if property == "powerLE2" {
+        return if card.power <= 2i32 { 1i32 } else { 0i32 }
+    }
+    if property == "powerLE3" {
+        return if card.power <= 3i32 { 1i32 } else { 0i32 }
+    }
+    -1i32
+}
+
+priv fn parse_prop_int(s: str) -> i32 {
+    let tb: [u8] = s.trim()
+    let val: i32 = 0i32
+    let i: u64 = 0u64
+    while i < tb.len() {
+        let ch: u8 = tb[i]
+        if ch >= '0' && ch <= '9' {
+            val = val * 10i32 + (ch - '0').to_i32()
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    val
+}
+
+/// Evaluates a Forge ValidCard / ValidTgts expression (supports comma & semicolon OR clauses,
+/// dynamic X value for cmcLEX / powerLEX, attached_by_id for EnchantedBy/EquippedBy, and card_name for !named...).
+pub fn card_matches_valid_expr_full(
+    card: CardPropView,
+    ct: CardTypeInfo,
+    card_name: str,
+    expr: str,
+    source_controller: u32,
+    source_id: u64,
+    source_attached_to_card: u64,
+    x_val: i32,
+) -> bool {
+    if card.is_phased_out { return false }
+    // Handle both comma and semicolon OR separators
+    let semi_parts = expr.split(";")
+    for sp in semi_parts {
+        let alts = sp.split(",")
+        for raw_alt in alts {
+            let alt = raw_alt.trim()
+            if alt.is_empty() { continue }
+            if card_matches_single_valid(card, ct, card_name, alt, source_controller, source_id, source_attached_to_card, x_val) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn card_matches_single_valid(
+    card: CardPropView,
+    ct: CardTypeInfo,
+    card_name: str,
+    alt: str,
+    source_controller: u32,
+    source_id: u64,
+    source_attached_to_card: u64,
+    x_val: i32,
+) -> bool {
+    let ab: [u8] = alt
+    let dot: u64 = ab.len()
+    let i: u64 = 0u64
+    while i < ab.len() {
+        if ab[i] == '.' { dot = i; break }
+        i += 1u64
+    }
+    let base: view str = alt[0..dot]
+    if !card_matches_base_type(card, ct, base) {
+        return false
+    }
+    if dot >= ab.len() {
+        return true
+    }
+    let rest: str = alt[(dot + 1u64)..].clone()
+    let props = rest.split("+")
+    for p in props {
+        let pt = p.trim()
+        if pt.is_empty() { continue }
+        let neg: bool = pt.starts_with("!")
+        let prop_name: str = if neg { pt[1..].clone() } else { pt.clone() }
+        let matched = eval_single_prop(card, ct, card_name, prop_name, source_controller, source_id, source_attached_to_card, x_val)
+        if neg {
+            if matched { return false }
+        } else {
+            if !matched { return false }
+        }
+    }
+    true
+}
+
+priv fn eval_single_prop(
+    card: CardPropView,
+    ct: CardTypeInfo,
+    card_name: str,
+    prop_name: str,
+    source_controller: u32,
+    source_id: u64,
+    source_attached_to_card: u64,
+    x_val: i32,
+) -> bool {
+    let fast = fast_card_has_property(card, prop_name, source_controller, source_id)
+    if fast >= 0i32 {
+        return fast == 1i32
+    }
+    if prop_name == "EnchantedBy" || prop_name == "EquippedBy" {
+        return source_attached_to_card != 0u64 && card.id == source_attached_to_card
+    }
+    if prop_name == "cmcLEX" {
+        return card.cmc.to_i32() <= x_val
+    }
+    if prop_name == "cmcGEX" {
+        return card.cmc.to_i32() >= x_val
+    }
+    if prop_name == "powerLEX" {
+        return card.power <= x_val
+    }
+    if prop_name.starts_with("cmcLE") {
+        let lim = parse_prop_int(prop_name[5..].clone())
+        return card.cmc.to_i32() <= lim
+    }
+    if prop_name.starts_with("cmcGE") {
+        let lim = parse_prop_int(prop_name[5..].clone())
+        return card.cmc.to_i32() >= lim
+    }
+    if prop_name.starts_with("cmcEQ") {
+        let lim = parse_prop_int(prop_name[5..].clone())
+        return card.cmc.to_i32() == lim
+    }
+    if prop_name.starts_with("powerLE") {
+        let lim = parse_prop_int(prop_name[7..].clone())
+        return card.power <= lim
+    }
+    if prop_name.starts_with("powerGE") {
+        let lim = parse_prop_int(prop_name[7..].clone())
+        return card.power >= lim
+    }
+    if prop_name.starts_with("named") {
+        let want: str = prop_name[5..].clone()
+        return ascii_eq_ignore_case(card_name, want)
+    }
+    if prop_name.starts_with("non") && prop_name.len() > 3u64 {
+        let sub: str = prop_name[3..].clone()
+        return !card_matches_base_type(card, ct, sub)
+    }
+    card_matches_base_type(card, ct, prop_name)
+}
+
+priv fn card_matches_base_type(card: CardPropView, ct: CardTypeInfo, base: str) -> bool {
+    if base == "Card" || base == "Any" || base == "Permanent" {
+        if base == "Permanent" {
+            return (card.core_types & (TYPE_LAND | TYPE_CREATURE | TYPE_ARTIFACT | TYPE_ENCHANTMENT | TYPE_PLANESWALKER | TYPE_BATTLE)) != 0u32
+        }
+        return true
+    }
+    if base == "Creature" { return (card.core_types & TYPE_CREATURE) != 0u32 }
+    if base == "Land" { return (card.core_types & TYPE_LAND) != 0u32 }
+    if base == "Artifact" { return (card.core_types & TYPE_ARTIFACT) != 0u32 }
+    if base == "Enchantment" { return (card.core_types & TYPE_ENCHANTMENT) != 0u32 }
+    if base == "Instant" { return (card.core_types & TYPE_INSTANT) != 0u32 }
+    if base == "Sorcery" { return (card.core_types & TYPE_SORCERY) != 0u32 }
+    if base == "Planeswalker" { return (card.core_types & TYPE_PLANESWALKER) != 0u32 }
+    if base == "Battle" { return (card.core_types & TYPE_BATTLE) != 0u32 }
+    if base == "White" { return (card.color_mask & COLOR_WHITE) != 0u8 }
+    if base == "Blue" { return (card.color_mask & COLOR_BLUE) != 0u8 }
+    if base == "Black" { return (card.color_mask & COLOR_BLACK) != 0u8 }
+    if base == "Red" { return (card.color_mask & COLOR_RED) != 0u8 }
+    if base == "Green" { return (card.color_mask & COLOR_GREEN) != 0u8 }
+    ct.fast_has_subtype(base)
+}
+
+test "fast hooks and valid expression evaluation" {
+    let ct = CardTypeInfo {
+        core_types: TYPE_CREATURE,
+        supertypes: 0u16,
+        subtypes: ["Zombie", "Warrior"],
+        is_saga: false,
+        all_creature_types: false,
+    }
+    assert ct.fast_has_subtype("Zombie")
+    assert !ct.fast_has_subtype("Goblin")
+    assert !ct.fast_has_subtype("Saga")
+    let pv = CardPropView {
+        id: 10u64,
+        owner: 0u32,
+        controller: 0u32,
+        zone: .Graveyard,
+        core_types: TYPE_CREATURE,
+        supertypes: 0u16,
+        power: 2i32,
+        toughness: 2i32,
+        cmc: 3u32,
+        color_mask: COLOR_BLACK,
+        keywords_mask: 0u32,
+        is_saga: false,
+        is_tapped: false,
+        is_token: false,
+        is_commander: false,
+        is_attacking: false,
+        is_blocking: false,
+        is_phased_out: false,
+        attacked_this_turn: false,
+        is_escaped: false,
+        attached_to_card: 0u64,
+        is_remembered: false,
+        is_effect_source: false,
+    }
+    assert fast_card_has_property(pv, "YouCtrl", 0u32, 99u64) == 1i32
+    assert fast_card_has_property(pv, "inZoneGraveyard", 0u32, 99u64) == 1i32
+    assert card_matches_valid_expr_full(pv, ct, "Warren Soultrader", "Creature.YouCtrl+powerLE2", 0u32, 99u64, 0u64, 0i32)
+    assert card_matches_valid_expr_full(pv, ct, "Warren Soultrader", "Creature.YouOwn+cmcLEX+nonHuman", 0u32, 99u64, 0u64, 3i32)
+    assert !card_matches_valid_expr_full(pv, ct, "Warren Soultrader", "Creature.YouOwn+cmcLEX", 0u32, 99u64, 0u64, 2i32)
+    let big = CardPropView { power: 6i32, ..pv }
+    assert !card_matches_valid_expr_full(big, ct, "Grave Titan", "Creature.YouCtrl+powerLE2", 0u32, 99u64, 0u64, 0i32)
+}

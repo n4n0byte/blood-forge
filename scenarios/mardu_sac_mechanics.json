@@ -1,0 +1,178 @@
+{
+  "name": "Mardu Graveyard & Sacrifice Mechanics Proof Suite",
+  "scenarios": [
+    {
+      "name": "alesha_reanimates_power_2_with_etb",
+      "description": "Alesha attacks, pays {W/B}{W/B}, and legally returns power-2 Solemn Simulacrum from graveyard to battlefield tapped and attacking, triggering Solemn's land-fetch ETB.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 101,
+      "state": [
+        "turn=4",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=40",
+        "p1life=40",
+        "p0battlefield=Alesha, Who Smiles at Death;Swamp;Plains;Mountain",
+        "p0graveyard=Solemn Simulacrum",
+        "p0hand=",
+        "p0library=Swamp;Plains;Mountain;Swamp;Plains;Mountain",
+        "p1battlefield=",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "assertions": {
+        "min_reanimations": 1,
+        "reanimated_cards": ["Solemn Simulacrum"],
+        "min_triggers_from": {
+          "Alesha, Who Smiles at Death": 1,
+          "Solemn Simulacrum": 1
+        },
+        "cards_on_battlefield": ["Alesha, Who Smiles at Death", "Solemn Simulacrum"],
+        "min_opponent_life_lost": 5
+      }
+    },
+    {
+      "name": "alesha_rejects_power_greater_than_2",
+      "description": "Negative rules enforcement proof: Alesha CANNOT target Grave Titan (power 6 > 2) in the graveyard, so Grave Titan must remain in the graveyard.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 102,
+      "state": [
+        "turn=4",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=40",
+        "p1life=40",
+        "p0battlefield=Alesha, Who Smiles at Death;Swamp;Plains;Mountain",
+        "p0graveyard=Grave Titan",
+        "p0hand=",
+        "p0library=Swamp;Plains;Mountain;Swamp;Plains",
+        "p1battlefield=",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "assertions": {
+        "max_reanimations": 0,
+        "not_reanimated_cards": ["Grave Titan"],
+        "cards_in_graveyard": ["Grave Titan"],
+        "cards_not_on_battlefield": ["Grave Titan"]
+      }
+    },
+    {
+      "name": "sacrifice_drain_lethal_finisher",
+      "description": "Deterministic combo proof: Viscera Seer sacrifices Doomed Traveler (creating a Spirit token) and Reassembling Skeleton, firing Blood Artist + Zulaport Cutthroat triggers to drain opponent from 4 life to 0 through blockers.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 103,
+      "after_actions": "pass",
+      "state": [
+        "turn=5",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=20",
+        "p1life=4",
+        "p0battlefield=Viscera Seer;Blood Artist;Zulaport Cutthroat;Reassembling Skeleton;Doomed Traveler",
+        "p0graveyard=",
+        "p0hand=",
+        "p0library=Swamp;Swamp;Swamp;Swamp;Swamp",
+        "p1battlefield=Wall of Denial;Wall of Denial;Wall of Denial",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "actions": [
+        { "type": "activate", "card": "Viscera Seer", "sacrifice": "Doomed Traveler" },
+        { "type": "activate", "card": "Viscera Seer", "sacrifice": "Reassembling Skeleton" }
+      ],
+      "assertions": {
+        "min_sacrifices": 2,
+        "min_triggers_from": {
+          "Blood Artist": 2,
+          "Zulaport Cutthroat": 2
+        },
+        "max_opponent_life": 0,
+        "player_won": true
+      }
+    },
+    {
+      "name": "karmic_guide_reanimation_chain",
+      "description": "Casting Karmic Guide from hand with a creature in the graveyard legally reanimates it via Karmic Guide's ETB trigger.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 104,
+      "state": [
+        "turn=5",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=40",
+        "p1life=40",
+        "p0battlefield=Plains;Plains;Swamp;Swamp;Mountain",
+        "p0graveyard=Grave Titan",
+        "p0hand=Karmic Guide",
+        "p0library=Swamp;Plains;Mountain;Swamp;Plains",
+        "p1battlefield=",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "assertions": {
+        "min_reanimations": 1,
+        "reanimated_cards": ["Grave Titan"],
+        "min_triggers_from": {
+          "Karmic Guide": 1,
+          "Grave Titan": 1
+        },
+        "cards_on_battlefield": ["Karmic Guide", "Grave Titan"]
+      }
+    },
+    {
+      "name": "karmic_guide_reveillark_infinite_loop_proof",
+      "description": "Full-rules proof of the classic Mardu infinite sacrifice loop: sacrifice Karmic Guide, sacrifice Reveillark (returns Karmic Guide which returns Reveillark), repeat cycle with Blood Artist draining opponent on every death.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 105,
+      "after_actions": "pass",
+      "state": [
+        "turn=6",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=30",
+        "p1life=40",
+        "p0battlefield=Viscera Seer;Blood Artist;Karmic Guide;Reveillark",
+        "p0graveyard=",
+        "p0hand=",
+        "p0library=Swamp;Plains;Mountain;Swamp;Plains;Mountain",
+        "p1battlefield=",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "actions": [
+        { "type": "activate", "card": "Viscera Seer", "sacrifice": "Karmic Guide" },
+        { "type": "activate", "card": "Viscera Seer", "sacrifice": "Reveillark" },
+        { "type": "activate", "card": "Viscera Seer", "sacrifice": "Karmic Guide" },
+        { "type": "activate", "card": "Viscera Seer", "sacrifice": "Reveillark" }
+      ],
+      "assertions": {
+        "min_sacrifices": 4,
+        "min_reanimations": 4,
+        "reanimated_cards": ["Karmic Guide", "Reveillark"],
+        "min_triggers_from": {
+          "Reveillark": 2,
+          "Karmic Guide": 2,
+          "Blood Artist": 4
+        },
+        "min_opponent_life_lost": 4,
+        "cards_on_battlefield": ["Viscera Seer", "Blood Artist", "Karmic Guide", "Reveillark"]
+      }
+    }
+  ]
+}

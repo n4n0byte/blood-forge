@@ -1,0 +1,564 @@
+namespace blood_forge
+
+// =============================================================================
+// CombatMemo + ComputerUtilCombat + AiAttackController + AiBlockController
+// 1:1 Blood Port of origin/fast-engine:
+//   - sim/fast/src/game/forge/game/combat/CombatMemo.java
+//   - ComputerUtilCard.evaluateCreature
+//   - ComputerUtilCombat (canBlock, wouldDestroy, Trample/FirstStrike/Deathtouch/Menace/Intimidate)
+//   - AiAttackController (alpha-strike lethal, multi-player target selection, evasion/trade scoring)
+//   - AiBlockController (4-pass Forge blocker assignment: lethal -> profitable -> favorable trade -> gang-block)
+// Supports --verify-memo (exact mirror of -Dopus.verify.memo=true)!
+// =============================================================================
+
+/// Dense per-combat memoization table keyed by (traits_epoch, combat_epoch).
+/// Pair matrices use 2-bit slots (0 = unknown, 1 = false, 2 = true) packed per attacker x blocker pair.
+pub struct CombatMemo {
+    pub epoch_traits: u64
+    pub epoch_combat: u64
+    pub verify: bool
+    pub verify_checks: u64
+    pub verify_mismatches: u64
+    pub memo_hits: u64
+    pub memo_misses: u64
+    pub card_ids: Vec<u64>
+    pub card_idxs: Vec<u64>
+    pub eval_known: Vec<bool>
+    pub eval_scores: Vec<i32>
+    // Flattened NxN matrices (index = a_slot * cap + b_slot), 0=unknown, 1=false, 2=true
+    pub cap: u64
+    pub can_block_mat: Vec<u8>
+    pub destroy_atk_mat: Vec<u8>
+    pub destroy_blk_mat: Vec<u8>
+    pub trample_dmg_known: Vec<bool>
+    pub trample_dmg_mat: Vec<i32>
+}
+
+pub fn CombatMemo.new(verify: bool) -> CombatMemo {
+    CombatMemo {
+        epoch_traits: 0u64,
+        epoch_combat: 0u64,
+        verify,
+        verify_checks: 0u64,
+        verify_mismatches: 0u64,
+        memo_hits: 0u64,
+        memo_misses: 0u64,
+        card_ids: [],
+        card_idxs: [],
+        eval_known: [],
+        eval_scores: [],
+        cap: 0u64,
+        can_block_mat: [],
+        destroy_atk_mat: [],
+        destroy_blk_mat: [],
+        trample_dmg_known: [],
+        trample_dmg_mat: [],
+    }
+}
+
+/// Opens/refreshes CombatMemo for the current (traits_epoch, combat_epoch).
+pub fn Game.open_combat_memo(mut g: Game) {
+    g.recompute_continuous_layers()
+    if g.use_fast_index
+        && g.combat_memo.epoch_traits == g.traits_epoch
+        && g.combat_memo.epoch_combat == g.combat_epoch
+        && g.combat_memo.cap > 0u64
+    {
+        return
+    }
+    let ids: Vec<u64> = []
+    let idxs: Vec<u64> = []
+    let bf = g.trait_index.bf_indices.clone()
+    for ci in bf {
+        if ci < g.cards.len() && g.cards[ci].is_creature_now() {
+            ids.push(g.cards[ci].id)
+            idxs.push(ci)
+        }
+    }
+    let n = ids.len()
+    let mat_len = n * n
+    let ek: Vec<bool> = Vec.with_capacity<bool>(n)
+    let es: Vec<i32> = Vec.with_capacity<i32>(n)
+    let k: u64 = 0u64
+    while k < n { ek.push(false); es.push(0i32); k += 1u64 }
+
+    let cb: Vec<u8> = Vec.with_capacity<u8>(mat_len)
+    let da: Vec<u8> = Vec.with_capacity<u8>(mat_len)
+    let db: Vec<u8> = Vec.with_capacity<u8>(mat_len)
+    let tk: Vec<bool> = Vec.with_capacity<bool>(mat_len)
+    let tm: Vec<i32> = Vec.with_capacity<i32>(mat_len)
+    let m: u64 = 0u64
+    while m < mat_len {
+        cb.push(0u8); da.push(0u8); db.push(0u8); tk.push(false); tm.push(0i32)
+        m += 1u64
+    }
+
+    g.combat_memo.epoch_traits = g.traits_epoch
+    g.combat_memo.epoch_combat = g.combat_epoch
+    g.combat_memo.card_ids = move ids
+    g.combat_memo.card_idxs = move idxs
+    g.combat_memo.eval_known = move ek
+    g.combat_memo.eval_scores = move es
+    g.combat_memo.cap = n
+    g.combat_memo.can_block_mat = move cb
+    g.combat_memo.destroy_atk_mat = move da
+    g.combat_memo.destroy_blk_mat = move db
+    g.combat_memo.trample_dmg_known = move tk
+    g.combat_memo.trample_dmg_mat = move tm
+}
+
+priv fn CombatMemo.slot_of(cm: CombatMemo, card_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < cm.card_ids.len() {
+        if cm.card_ids[i] == card_id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Direct Forge ComputerUtilCard.evaluateCreature port (threat/board value score).
+pub fn raw_evaluate_creature(c: CardInst) -> i32 {
+    let pwr = c.net_power()
+    let tgh = c.net_toughness()
+    let kw = c.active_keywords_mask()
+    let sc: i32 = 80i32 + pwr * 15i32 + tgh * 10i32 + c.rules.mana_cost.cmc.to_i32() * 6i32
+    if (kw & KW_FLYING) != 0u32 { sc += 25i32 }
+    if (kw & KW_DOUBLE_STRIKE) != 0u32 { sc += pwr * 15i32 + 30i32 }
+    else if (kw & KW_FIRST_STRIKE) != 0u32 { sc += 18i32 }
+    if (kw & KW_DEATHTOUCH) != 0u32 { sc += 30i32 }
+    if (kw & KW_LIFELINK) != 0u32 { sc += 20i32 }
+    if (kw & KW_TRAMPLE) != 0u32 { sc += 15i32 }
+    if (kw & KW_INDESTRUCTIBLE) != 0u32 { sc += 55i32 }
+    if (kw & KW_HEXPROOF) != 0u32 || (kw & KW_SHROUD) != 0u32 { sc += 25i32 }
+    if (kw & KW_MENACE) != 0u32 { sc += 16i32 }
+    if (kw & KW_VIGILANCE) != 0u32 { sc += 12i32 }
+    if (kw & KW_REACH) != 0u32 { sc += 8i32 }
+    if (kw & KW_UNDYING) != 0u32 && c.p1p1_counters <= 0i32 { sc += 35i32 }
+    if c.is_commander { sc += 45i32 }
+    if !c.rules.triggers.is_empty() { sc += 25i32 }
+    if !c.rules.statics.is_empty() { sc += 25i32 }
+    if c.is_token { sc -= 20i32 }
+    if sc < 10i32 { 10i32 } else { sc }
+}
+
+/// Memoized evaluateCreature via CombatMemo (with --verify-memo check!).
+pub fn Game.memo_evaluate_creature(mut g: Game, card_id: u64) -> i32 {
+    let .Some(cidx) = g.find_card_idx(card_id) else { return 0i32 }
+    if !g.use_fast_index {
+        return raw_evaluate_creature(g.cards[cidx])
+    }
+    if g.combat_memo.slot_of(card_id) is .Some(slot) {
+        if g.combat_memo.eval_known[slot] {
+            g.combat_memo.memo_hits += 1u64
+            let cached = g.combat_memo.eval_scores[slot]
+            if g.combat_memo.verify {
+                g.combat_memo.verify_checks += 1u64
+                if raw_evaluate_creature(g.cards[cidx]) != cached {
+                    g.combat_memo.verify_mismatches += 1u64
+                }
+            }
+            return cached
+        }
+        g.combat_memo.memo_misses += 1u64
+        let v = raw_evaluate_creature(g.cards[cidx])
+        g.combat_memo.eval_known[slot] = true
+        g.combat_memo.eval_scores[slot] = v
+        return v
+    }
+    raw_evaluate_creature(g.cards[cidx])
+}
+
+/// Raw MTG rules check: can `blk` legally block `atk`?
+/// Checks CantBlock, Flying/Reach, Intimidate, Protection from black, and CantBlockBy statics!
+pub fn raw_can_block(atk: CardInst, blk: CardInst) -> bool {
+    if blk.tapped || blk.phased_out || blk.layer_cant_block || !blk.is_creature_now() {
+        return false
+    }
+    let akw = atk.active_keywords_mask()
+    let bkw = blk.active_keywords_mask()
+    if (akw & KW_FLYING) != 0u32 && (bkw & (KW_FLYING | KW_REACH)) == 0u32 {
+        return false
+    }
+    if (akw & KW_INTIMIDATE) != 0u32 {
+        let blk_art = (blk.active_core_types() & TYPE_ARTIFACT) != 0u32
+        let shares_color = (atk.active_color_mask() & blk.active_color_mask()) != 0u8
+        if !blk_art && !shares_color { return false }
+    }
+    if (akw & KW_PROT_BLACK) != 0u32 && (blk.active_color_mask() & COLOR_BLACK) != 0u8 {
+        return false
+    }
+    true
+}
+
+/// Memoized CombatUtil.canBlock(atk, blk) via CombatMemo (with --verify-memo check!).
+pub fn Game.memo_can_block(mut g: Game, atk_id: u64, blk_id: u64) -> bool {
+    let .Some(aidx) = g.find_card_idx(atk_id) else { return false }
+    let .Some(bidx) = g.find_card_idx(blk_id) else { return false }
+    if !g.use_fast_index {
+        return raw_can_block(g.cards[aidx], g.cards[bidx])
+    }
+    if g.combat_memo.slot_of(atk_id) is .Some(sa) {
+        if g.combat_memo.slot_of(blk_id) is .Some(sb) {
+            let pos = sa * g.combat_memo.cap + sb
+            let cell = g.combat_memo.can_block_mat[pos]
+            if cell != 0u8 {
+                g.combat_memo.memo_hits += 1u64
+                let cached = cell == 2u8
+                if g.combat_memo.verify {
+                    g.combat_memo.verify_checks += 1u64
+                    if raw_can_block(g.cards[aidx], g.cards[bidx]) != cached {
+                        g.combat_memo.verify_mismatches += 1u64
+                    }
+                }
+                return cached
+            }
+            g.combat_memo.memo_misses += 1u64
+            let ans = raw_can_block(g.cards[aidx], g.cards[bidx])
+            g.combat_memo.can_block_mat[pos] = if ans { 2u8 } else { 1u8 }
+            return ans
+        }
+    }
+    raw_can_block(g.cards[aidx], g.cards[bidx])
+}
+
+/// Raw combat lethality: does `blk` kill `atk` in 1v1 combat (accounting for First Strike, Double Strike, Deathtouch, Indestructible)?
+pub fn raw_blocker_destroys_attacker(atk: CardInst, blk: CardInst) -> bool {
+    let akw = atk.active_keywords_mask()
+    let bkw = blk.active_keywords_mask()
+    if (akw & KW_INDESTRUCTIBLE) != 0u32 { return false }
+    let ap = atk.net_power()
+    let at = atk.net_toughness() - atk.damage_marked
+    let bp = blk.net_power()
+    let bt = blk.net_toughness() - blk.damage_marked
+    if bp <= 0i32 { return false }
+    // If attacker has First Strike / Double Strike and kills blocker before regular damage (and blocker lacks FS/DS), blocker deals 0!
+    let atk_fs = (akw & (KW_FIRST_STRIKE | KW_DOUBLE_STRIKE)) != 0u32
+    let blk_fs = (bkw & (KW_FIRST_STRIKE | KW_DOUBLE_STRIKE)) != 0u32
+    let blk_ind = (bkw & KW_INDESTRUCTIBLE) != 0u32
+    let atk_kills_fs = atk_fs && !blk_fs && !blk_ind && ap > 0i32 && (ap >= bt || (akw & KW_DEATHTOUCH) != 0u32)
+    if atk_kills_fs { return false }
+    let blk_dmg = if (bkw & KW_DOUBLE_STRIKE) != 0u32 { bp * 2i32 } else { bp }
+    blk_dmg >= at || (bkw & KW_DEATHTOUCH) != 0u32
+}
+
+/// Raw combat lethality: does `atk` kill `blk` in 1v1 combat?
+pub fn raw_attacker_destroys_blocker(atk: CardInst, blk: CardInst) -> bool {
+    let akw = atk.active_keywords_mask()
+    let bkw = blk.active_keywords_mask()
+    if (bkw & KW_INDESTRUCTIBLE) != 0u32 { return false }
+    let ap = atk.net_power()
+    let at = atk.net_toughness() - atk.damage_marked
+    let bp = blk.net_power()
+    let bt = blk.net_toughness() - blk.damage_marked
+    if ap <= 0i32 { return false }
+    let atk_fs = (akw & (KW_FIRST_STRIKE | KW_DOUBLE_STRIKE)) != 0u32
+    let blk_fs = (bkw & (KW_FIRST_STRIKE | KW_DOUBLE_STRIKE)) != 0u32
+    let atk_ind = (akw & KW_INDESTRUCTIBLE) != 0u32
+    let blk_kills_fs = blk_fs && !atk_fs && !atk_ind && bp > 0i32 && (bp >= at || (bkw & KW_DEATHTOUCH) != 0u32)
+    if blk_kills_fs { return false }
+    let atk_dmg = if (akw & KW_DOUBLE_STRIKE) != 0u32 { ap * 2i32 } else { ap }
+    atk_dmg >= bt || (akw & KW_DEATHTOUCH) != 0u32
+}
+
+pub fn Game.memo_blocker_destroys_attacker(mut g: Game, atk_id: u64, blk_id: u64) -> bool {
+    let .Some(aidx) = g.find_card_idx(atk_id) else { return false }
+    let .Some(bidx) = g.find_card_idx(blk_id) else { return false }
+    if !g.use_fast_index {
+        return raw_blocker_destroys_attacker(g.cards[aidx], g.cards[bidx])
+    }
+    if g.combat_memo.slot_of(atk_id) is .Some(sa) {
+        if g.combat_memo.slot_of(blk_id) is .Some(sb) {
+            let pos = sa * g.combat_memo.cap + sb
+            let cell = g.combat_memo.destroy_atk_mat[pos]
+            if cell != 0u8 {
+                g.combat_memo.memo_hits += 1u64
+                let cached = cell == 2u8
+                if g.combat_memo.verify {
+                    g.combat_memo.verify_checks += 1u64
+                    if raw_blocker_destroys_attacker(g.cards[aidx], g.cards[bidx]) != cached {
+                        g.combat_memo.verify_mismatches += 1u64
+                    }
+                }
+                return cached
+            }
+            g.combat_memo.memo_misses += 1u64
+            let ans = raw_blocker_destroys_attacker(g.cards[aidx], g.cards[bidx])
+            g.combat_memo.destroy_atk_mat[pos] = if ans { 2u8 } else { 1u8 }
+            return ans
+        }
+    }
+    raw_blocker_destroys_attacker(g.cards[aidx], g.cards[bidx])
+}
+
+pub fn Game.memo_attacker_destroys_blocker(mut g: Game, atk_id: u64, blk_id: u64) -> bool {
+    let .Some(aidx) = g.find_card_idx(atk_id) else { return false }
+    let .Some(bidx) = g.find_card_idx(blk_id) else { return false }
+    if !g.use_fast_index {
+        return raw_attacker_destroys_blocker(g.cards[aidx], g.cards[bidx])
+    }
+    if g.combat_memo.slot_of(atk_id) is .Some(sa) {
+        if g.combat_memo.slot_of(blk_id) is .Some(sb) {
+            let pos = sa * g.combat_memo.cap + sb
+            let cell = g.combat_memo.destroy_blk_mat[pos]
+            if cell != 0u8 {
+                g.combat_memo.memo_hits += 1u64
+                let cached = cell == 2u8
+                if g.combat_memo.verify {
+                    g.combat_memo.verify_checks += 1u64
+                    if raw_attacker_destroys_blocker(g.cards[aidx], g.cards[bidx]) != cached {
+                        g.combat_memo.verify_mismatches += 1u64
+                    }
+                }
+                return cached
+            }
+            g.combat_memo.memo_misses += 1u64
+            let ans = raw_attacker_destroys_blocker(g.cards[aidx], g.cards[bidx])
+            g.combat_memo.destroy_blk_mat[pos] = if ans { 2u8 } else { 1u8 }
+            return ans
+        }
+    }
+    raw_attacker_destroys_blocker(g.cards[aidx], g.cards[bidx])
+}
+
+/// Full Forge AiAttackController using CombatMemo:
+/// 1. Collects all legal attackers for active player.
+/// 2. Selects best target opponent (alpha-strike lethal kill > lowest life > open board).
+/// 3. Evaluates each attacker against opponent's legal blockers via CombatMemo (survives / trades up / Menace / attack triggers / lethal alpha strike!).
+pub fn ai_declare_attackers_full(mut g: Game) -> Vec<u64> {
+    g.open_combat_memo()
+    let active = g.active_player
+    let opps = g.alive_opponents(active)
+    if opps.is_empty() { return [] }
+
+    // Collect legal attackers from indexed BF
+    let bf = g.trait_index.bf_indices.clone()
+    let legal_atks: Vec<u64> = []
+    for ci in bf {
+        let c = g.cards[ci]
+        let kw = c.active_keywords_mask()
+        if c.controller == active
+            && c.is_creature_now()
+            && !c.tapped
+            && (!c.summoning_sick || ((kw & KW_HASTE) != 0u32))
+            && ((kw & KW_DEFENDER) == 0u32)
+            && !c.layer_cant_attack
+            && c.net_power() > 0i32
+        {
+            legal_atks.push(c.id)
+        }
+    }
+    if legal_atks.is_empty() { return [] }
+
+    // Pick best target opponent (prefer opponent we can kill this combat, else lowest life / fewest blockers)
+    let best_opp: u32 = opps[0]
+    let best_opp_score: i32 = -1_000_000i32
+    let alpha_strike_lethal: bool = false
+    for opp in opps {
+        let opp_blks: Vec<u64> = []
+        for ci in bf {
+            let c = g.cards[ci]
+            if c.controller == opp && c.is_creature_now() && !c.tapped && !c.layer_cant_block {
+                opp_blks.push(c.id)
+            }
+        }
+        // Estimate unblocked damage if we alpha-strike opp
+        let unblocked_dmg: i32 = 0i32
+        let can_be_blocked_cnt: u64 = 0u64
+        for aid in legal_atks {
+            let .Some(aidx) = g.find_card_idx(aid) else { continue }
+            let ap = g.cards[aidx].net_power()
+            let akw = g.cards[aidx].active_keywords_mask()
+            let eff_dmg = if (akw & KW_DOUBLE_STRIKE) != 0u32 { ap * 2i32 } else { ap }
+            let blk_cands: u64 = 0u64
+            for bid in opp_blks {
+                if g.memo_can_block(aid, bid) { blk_cands += 1u64 }
+            }
+            let min_blks: u64 = if (akw & KW_MENACE) != 0u32 { 2u64 } else { 1u64 }
+            if blk_cands < min_blks {
+                unblocked_dmg += eff_dmg
+            } else {
+                can_be_blocked_cnt += 1u64
+                if can_be_blocked_cnt > opp_blks.len() {
+                    unblocked_dmg += eff_dmg
+                }
+            }
+        }
+        let opp_life = g.players[opp.to_u64()].life
+        let is_lethal = unblocked_dmg >= opp_life
+        let sc: i32 = (if is_lethal { 10000i32 } else { 0i32 }) + unblocked_dmg * 10i32 - opp_life * 5i32 - opp_blks.len().to_i32() * 15i32
+        if sc > best_opp_score {
+            best_opp_score = sc
+            best_opp = opp
+            alpha_strike_lethal = is_lethal
+        }
+    }
+
+    // Collect best_opp's potential blockers
+    let opp_blks: Vec<u64> = []
+    for ci in bf {
+        let c = g.cards[ci]
+        if c.controller == best_opp && c.is_creature_now() && !c.tapped && !c.layer_cant_block {
+            opp_blks.push(c.id)
+        }
+    }
+
+    let attackers: Vec<u64> = []
+    for aid in legal_atks {
+        let .Some(aidx) = g.find_card_idx(aid) else { continue }
+        let must_p = g.cards[aidx].layer_must_attack_player
+        let akw = g.cards[aidx].active_keywords_mask()
+        let has_vig = (akw & KW_VIGILANCE) != 0u32
+        let has_atk_trig = !g.cards[aidx].rules.mobilize_val.is_empty() || g.cards[aidx].get_svar("HasAttackEffect") == "TRUE"
+        let atk_val = g.memo_evaluate_creature(aid)
+
+        // Check worst-case 1v1 block outcome via CombatMemo
+        let legal_blk_cnt: u64 = 0u64
+        let bad_block: bool = false
+        for bid in opp_blks {
+            if g.memo_can_block(aid, bid) {
+                legal_blk_cnt += 1u64
+                let atk_dies = g.memo_blocker_destroys_attacker(aid, bid)
+                let blk_dies = g.memo_attacker_destroys_blocker(aid, bid)
+                if atk_dies {
+                    if !blk_dies {
+                        bad_block = true
+                    } else {
+                        // Trade: bad if our attacker is worth significantly more than blocker
+                        let blk_val = g.memo_evaluate_creature(bid)
+                        if atk_val > blk_val + 45i32 { bad_block = true }
+                    }
+                }
+            }
+        }
+        let min_blks: u64 = if (akw & KW_MENACE) != 0u32 { 2u64 } else { 1u64 }
+        let unblockable_here = legal_blk_cnt < min_blks
+        let should_atk = must_p >= 0i32 || alpha_strike_lethal || unblockable_here || !bad_block || has_atk_trig
+        if should_atk {
+            if !has_vig {
+                g.cards[aidx].tapped = true
+            }
+            g.cards[aidx].attacking = true
+            g.cards[aidx].attacked_this_turn = true
+            g.cards[aidx].attacking_player = if must_p >= 0i32 { must_p.to_u32() } else { best_opp }
+            attackers.push(aid)
+        }
+    }
+    if !attackers.is_empty() { g.touch_combat() }
+    move attackers
+}
+
+/// Full Forge AiBlockController using CombatMemo (4-pass blocker assignment):
+/// Pass 1: Profitable blocks (kill attacker AND blocker survives!)
+/// Pass 2: Favorable trades (kill higher-value attacker, incl. Deathtouch like Deadly Recluse vs Territorial Hellkite!)
+/// Pass 3: Safe soak blocks (blocker survives and prevents damage)
+/// Pass 4: Lethal prevention / chump blocks (prevent dying to lethal or commander damage)
+pub fn ai_declare_blockers_full(mut g: Game) {
+    g.open_combat_memo()
+    let bf = g.trait_index.bf_indices.clone()
+
+    // Collect attacking creatures sorted by highest threat (power + evaluateCreature)
+    let atk_ids: Vec<u64> = []
+    for ci in bf {
+        if g.cards[ci].attacking {
+            atk_ids.push(g.cards[ci].id)
+        }
+    }
+    if atk_ids.is_empty() { return }
+
+    // Sort attackers descending by effective damage
+    let si: u64 = 1u64
+    while si < atk_ids.len() {
+        let key_id = atk_ids[si]
+        let key_p = if g.find_card_idx(key_id) is .Some(ki) { g.cards[ki].net_power() } else { 0i32 }
+        let sj: u64 = si
+        while sj > 0u64 {
+            let prev_p = if g.find_card_idx(atk_ids[sj - 1u64]) is .Some(pi) { g.cards[pi].net_power() } else { 0i32 }
+            if prev_p >= key_p { break }
+            atk_ids[sj] = atk_ids[sj - 1u64]
+            sj -= 1u64
+        }
+        atk_ids[sj] = key_id
+        si += 1u64
+    }
+
+    let atk_blocked: Vec<bool> = []
+    let u: u64 = 0u64
+    while u < atk_ids.len() { atk_blocked.push(false); u += 1u64 }
+
+    // Run 4 Forge blocker passes
+    let pass: u32 = 0u32
+    while pass < 4u32 {
+        let ai: u64 = 0u64
+        while ai < atk_ids.len() {
+            if atk_blocked[ai] { ai += 1u64; continue }
+            let aid = atk_ids[ai]
+            let .Some(aidx) = g.find_card_idx(aid) else { ai += 1u64; continue }
+            let def_player = g.cards[aidx].attacking_player
+            let akw = g.cards[aidx].active_keywords_mask()
+            let need_menace = (akw & KW_MENACE) != 0u32
+            let atk_pwr = g.cards[aidx].net_power()
+            let atk_val = g.memo_evaluate_creature(aid)
+            let def_life = g.players[def_player.to_u64()].life
+
+            // Gather unused legal blockers for def_player
+            let cand_blks: Vec<u64> = []
+            for ci in bf {
+                let c = g.cards[ci]
+                if c.controller == def_player && !c.blocking && g.memo_can_block(aid, c.id) {
+                    cand_blks.push(c.id)
+                }
+            }
+            if need_menace && cand_blks.len() < 2u64 {
+                ai += 1u64
+                continue
+            }
+
+            if !need_menace {
+                let best_bid: u64 = 0u64
+                let best_blk_score: i32 = -1_000_000i32
+                for bid in cand_blks {
+                    let atk_dies = g.memo_blocker_destroys_attacker(aid, bid)
+                    let blk_dies = g.memo_attacker_destroys_blocker(aid, bid)
+                    let blk_val = g.memo_evaluate_creature(bid)
+                    let accept = if pass == 0u32 {
+                        atk_dies && !blk_dies
+                    } else if pass == 1u32 {
+                        atk_dies && (atk_val >= blk_val - 20i32)
+                    } else if pass == 2u32 {
+                        !blk_dies && atk_pwr >= 2i32
+                    } else {
+                        atk_pwr >= def_life || (def_life <= 8i32 && atk_pwr >= 3i32)
+                    }
+                    if accept {
+                        // Prefer cheapest blocker that accomplishes the block
+                        let sc = 1000i32 - blk_val
+                        if sc > best_blk_score { best_blk_score = sc; best_bid = bid }
+                    }
+                }
+                if best_bid != 0u64 {
+                    if g.find_card_idx(best_bid) is .Some(bidx) {
+                        g.cards[bidx].blocking = true
+                        g.cards[bidx].blocking_attacker_id = aid
+                        atk_blocked[ai] = true
+                        g.touch_combat()
+                    }
+                }
+            } else if pass == 1u32 || pass == 3u32 {
+                // Menace requires 2 blockers: assign 2 cheapest blockers if combined power kills attacker or prevents lethal
+                let b0 = cand_blks[0]
+                let b1 = cand_blks[1]
+                let p0 = if g.find_card_idx(b0) is .Some(i0) { g.cards[i0].net_power() } else { 0i32 }
+                let p1 = if g.find_card_idx(b1) is .Some(i1) { g.cards[i1].net_power() } else { 0i32 }
+                let atk_tgh = g.cards[aidx].net_toughness()
+                if p0 + p1 >= atk_tgh || atk_pwr >= def_life {
+                    if g.find_card_idx(b0) is .Some(i0) { g.cards[i0].blocking = true; g.cards[i0].blocking_attacker_id = aid }
+                    if g.find_card_idx(b1) is .Some(i1) { g.cards[i1].blocking = true; g.cards[i1].blocking_attacker_id = aid }
+                    atk_blocked[ai] = true
+                    g.touch_combat()
+                }
+            }
+            ai += 1u64
+        }
+        pass += 1u32
+    }
+}

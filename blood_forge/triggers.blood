@@ -1,0 +1,1094 @@
+namespace blood_forge
+
+// =============================================================================
+// Complete MTG Forge Trigger Dispatcher
+// Handles: ChangesZone, Phase, Attacks (+ K:Mobilize), AttackersDeclared,
+// DamageDone, Sacrificed, TokenCreated, LifeLost, LifeGained, CommitCrime,
+// Discarded, DelayedTrigger, K:Undying, K:Fabricate, Panharmonicon, and
+// MTG 603.3d target legality + deterministic Forge alphabetical ordering.
+// =============================================================================
+
+pub fn zone_matches_str(z: ZoneKind, s: str) -> bool {
+    if s.is_empty() || s == "Any" { return true }
+    let parts = s.split(",")
+    for p in parts {
+        let t = p.trim()
+        if t == "Any" { return true }
+        if t == "Battlefield" && (z is .Battlefield) { return true }
+        if t == "Graveyard" && (z is .Graveyard) { return true }
+        if t == "Hand" && (z is .Hand) { return true }
+        if t == "Library" && (z is .Library) { return true }
+        if t == "Exile" && (z is .Exile) { return true }
+        if t == "Stack" && (z is .Stack) { return true }
+        if t == "Command" && (z is .Command) { return true }
+    }
+    false
+}
+
+pub fn trim_trace(s: str, max_len: u64) -> str {
+    let clean = s.replace("\n", " ").replace("\r", " ").trim()
+    if clean.len() <= max_len { return clean }
+    let cut = clean.floor_char_boundary(max_len)
+    let pref: str = clean[0..cut].clone()
+    "${pref}..."
+}
+
+/// Fires Mode$ SpellCast triggers (indexed via TraitIndex!).
+pub fn Game.check_spell_cast_triggers(mut g: Game, spell_id: u64, caster: u32) {
+    g.ensure_trait_index()
+    if g.trait_index.trig_spell_cast.is_empty() { return }
+    let .Some(sidx) = g.find_card_idx(spell_id) else { return }
+    let pv = g.cards[sidx].prop_view(false)
+    let ct = g.cards[sidx].active_card_type()
+    let sname = g.cards[sidx].active_name()
+    let cand_idxs = g.trait_index.trig_spell_cast.clone()
+    for idx_w in cand_idxs {
+        if idx_w >= g.cards.len() || !(g.cards[idx_w].zone is .Battlefield) || g.cards[idx_w].phased_out { continue }
+        let w = g.cards[idx_w].clone()
+        let w_id = w.id
+        let w_ctrl = w.controller
+        let w_name = w.active_name()
+        for tline in w.rules.triggers {
+            let fp = parse_forge_params(tline)
+            if fp.get_str("Mode") != "SpellCast" { continue }
+            let vp = fp.get_str("ValidActivatingPlayer")
+            if vp == "You" && w_ctrl != caster { continue }
+            if vp == "Opponent" && w_ctrl == caster { continue }
+            let vc = fp.get_str("ValidCard")
+            if !vc.is_empty() && !card_matches_valid_expr_full(pv, ct, sname, vc, w_ctrl, w_id, w.attached_to_card, 0i32) {
+                continue
+            }
+            let exec_k = fp.get_str("Execute")
+            let ab_script = w.get_svar(exec_k)
+            if ab_script.is_empty() { continue }
+            let desc = fp.get_str("TriggerDescription").replace("CARDNAME", w_name).replace("NICKNAME", w_name)
+            g.push_trigger_to_stack_ex(w_id, w_name, w_ctrl, spell_id, caster, false, -1i32, 0i32, [], false, desc, ab_script, false)
+        }
+    }
+}
+
+/// Fires Mode$ Drawn triggers (indexed via TraitIndex!).
+pub fn Game.check_drawn_triggers(mut g: Game, drawn_id: u64, drawer: u32) {
+    if !g.tracking_active { return }
+    g.ensure_trait_index()
+    if g.trait_index.trig_drawn.is_empty() { return }
+    let .Some(didx) = g.find_card_idx(drawn_id) else { return }
+    let pv = g.cards[didx].prop_view(false)
+    let ct = g.cards[didx].active_card_type()
+    let dname = g.cards[didx].active_name()
+    let cand_idxs = g.trait_index.trig_drawn.clone()
+    for idx_w in cand_idxs {
+        if idx_w >= g.cards.len() || !(g.cards[idx_w].zone is .Battlefield) || g.cards[idx_w].phased_out { continue }
+        let w = g.cards[idx_w].clone()
+        let w_id = w.id
+        let w_ctrl = w.controller
+        let w_name = w.active_name()
+        for tline in w.rules.triggers {
+            let fp = parse_forge_params(tline)
+            if fp.get_str("Mode") != "Drawn" { continue }
+            let vc = fp.get_str("ValidCard")
+            if !vc.is_empty() && !card_matches_valid_expr_full(pv, ct, dname, vc, w_ctrl, w_id, w.attached_to_card, 0i32) {
+                continue
+            }
+            let exec_k = fp.get_str("Execute")
+            let ab_script = w.get_svar(exec_k)
+            if ab_script.is_empty() { continue }
+            let desc = fp.get_str("TriggerDescription").replace("CARDNAME", w_name).replace("NICKNAME", w_name)
+            g.push_trigger_to_stack_ex(w_id, w_name, w_ctrl, drawn_id, drawer, false, -1i32, 0i32, [], false, desc, ab_script, false)
+        }
+    }
+}
+
+/// Scans all cards + Command-zone Emblems + DelayedTriggers for ChangesZone triggers matching (moved_id: from -> dest).
+pub fn Game.check_zone_change_triggers(
+    mut g: Game,
+    moved_id: u64,
+    old_id: u64,
+    from: ZoneKind,
+    dest: ZoneKind,
+    tokens: Map<str, CardRulesData>,
+) {
+    let .Some(midx) = g.find_card_idx(moved_id) else { return }
+    let moved_lki = g.cards[midx].prop_view(true)
+    let moved_cur = g.cards[midx].prop_view(false)
+    let moved_ct = g.cards[midx].active_card_type()
+    let moved_name = g.cards[midx].active_name()
+    let moved_ctrl = g.cards[midx].lki_controller
+    let moved_owner = g.cards[midx].owner
+    let moved_was_creature = (g.cards[midx].lki_core_types & TYPE_CREATURE) != 0u32
+    let moved_lki_kw = g.cards[midx].lki_keywords_mask
+    let moved_lki_p1p1 = g.cards[midx].lki_p1p1_counters
+    let moved_was_attacking = g.cards[midx].lki_was_attacking
+    let moved_fab = g.cards[midx].rules.fabricate_val
+
+    // 1. Check K:Undying (BF -> GY with 0 +1/+1 counters!)
+    if (from is .Battlefield) && (dest is .Graveyard) && ((moved_lki_kw & KW_UNDYING) != 0u32) && moved_lki_p1p1 <= 0i32 && !g.cards[midx].is_token {
+        g.push_trigger_to_stack_ex(
+            moved_id,
+            moved_name,
+            moved_owner,
+            moved_id,
+            moved_ctrl,
+            moved_was_attacking,
+            -1i32,
+            0i32,
+            [],
+            false,
+            "Undying — Return $moved_name from your graveyard to the battlefield with a +1/+1 counter on it.",
+            "DB$ ChangeZone | Origin$ Graveyard | Destination$ Battlefield | Defined$ TriggeredNewCardLKICopy | UndyingCounter$ True",
+            false,
+        )
+    }
+
+    // 2. Check K:Fabricate:N on ETB (e.g. Marionette Apprentice -> create N 1/1 Servo tokens)
+    if (dest is .Battlefield) && moved_fab > 0u32 {
+        g.push_trigger_to_stack_ex(
+            moved_id,
+            moved_name,
+            g.cards[midx].controller,
+            moved_id,
+            g.cards[midx].controller,
+            false,
+            -1i32,
+            0i32,
+            [],
+            false,
+            "Fabricate $moved_fab",
+            "DB$ Token | TokenScript$ c_1_1_a_servo | TokenAmount$ $moved_fab | TokenOwner$ You",
+            false,
+        )
+    }
+
+    // 3. Check DelayedTriggers for LTB (e.g. Animate Dead / Dance of the Dead / Necromancy leaving BF!)
+    let dt_fire: Vec<DelayedTriggerInst> = []
+    let dt_keep: Vec<DelayedTriggerInst> = []
+    for dt in g.delayed_triggers {
+        if dt.mode == "ChangesZone"
+            && (dt.source_card_id == old_id || dt.source_card_id == moved_id)
+            && zone_matches_str(from, dt.origin)
+        {
+            dt_fire.push(dt.clone())
+        } else {
+            dt_keep.push(dt.clone())
+        }
+    }
+    g.delayed_triggers = move dt_keep
+    for dt in dt_fire {
+        g.push_trigger_to_stack_ex(
+            dt.source_card_id,
+            dt.source_name,
+            dt.controller,
+            moved_id,
+            moved_ctrl,
+            moved_was_attacking,
+            -1i32,
+            0i32,
+            dt.remembered_ids,
+            false,
+            dt.description,
+            dt.execute_script,
+            false,
+        )
+    }
+
+    // 4. Scan ONLY indexed ChangesZone watchers (pre-sorted alphabetically by TraitIndex!)
+    g.ensure_trait_index()
+    let cand_idxs = g.trait_index.trig_changes_zone.clone()
+    // Ensure moved card itself is checked if it just moved out of BF/GY/Command (e.g. BF->Exile/Hand LTB)
+    if !cand_idxs.contains(midx) && (!g.cards[midx].rules.triggers.is_empty() || !g.cards[midx].rules.alt_triggers.is_empty()) {
+        cand_idxs.push(midx)
+    }
+    for idx_w in cand_idxs {
+        if idx_w >= g.cards.len() { continue }
+        if g.cards[idx_w].rules.triggers.is_empty() && g.cards[idx_w].rules.alt_triggers.is_empty() { continue }
+        let watcher = g.cards[idx_w].clone()
+        let watcher_id = watcher.id
+        if watcher.phased_out && watcher_id != moved_id { continue }
+        let is_self = watcher_id == moved_id
+        let watcher_ctrl = if is_self {
+            if dest is .Battlefield { watcher.controller } else { moved_ctrl }
+        } else {
+            watcher.controller
+        }
+        let watcher_zone: ZoneKind = if is_self {
+            if dest is .Battlefield { ZoneKind.Battlefield } else { from }
+        } else {
+            watcher.zone
+        }
+        let w_name = watcher.active_name()
+        let w_attached = watcher.attached_to_card
+        let trigs = if watcher.transformed && watcher.rules.has_alt_face {
+            watcher.rules.alt_triggers.clone()
+        } else {
+            watcher.rules.triggers.clone()
+        }
+
+        for tline in trigs {
+            let fp = parse_forge_params(tline)
+            if fp.get_str("Mode") != "ChangesZone" { continue }
+            let origin_s = fp.get_str("Origin")
+            let dest_s = fp.get_str("Destination")
+            let tz_s = fp.get_str("TriggerZones")
+            let valid_s = fp.get_str("ValidCard")
+            let exec_k = fp.get_str("Execute")
+            let desc_raw = fp.get_str("TriggerDescription")
+            let opt_dec = fp.get_str("OptionalDecider")
+            let is_static = fp.get_str("Static") == "True"
+            let is_pres = fp.get_str("IsPresent")
+
+            let zone_ok = if tz_s.is_empty() {
+                is_self || (watcher_zone is .Battlefield)
+            } else {
+                zone_matches_str(watcher_zone, tz_s)
+            }
+            if !zone_ok { continue }
+            if !zone_matches_str(from, origin_s) || !zone_matches_str(dest, dest_s) { continue }
+
+            let pv = if dest is .Battlefield { moved_cur } else { moved_lki }
+            if !card_matches_valid_expr_full(pv, moved_ct, moved_name, valid_s, watcher_ctrl, watcher_id, w_attached, 0i32) {
+                continue
+            }
+
+            let ab_script = watcher.get_svar(exec_k)
+            if ab_script.is_empty() { continue }
+
+            // Static$ True triggers execute immediately (e.g. Cleanup on LTB) without using stack/telemetry
+            if is_static {
+                let st_item = StackItem {
+                    id: 0u64,
+                    kind: .Triggered,
+                    source_card_id: watcher_id,
+                    source_name: w_name.clone(),
+                    controller: watcher_ctrl,
+                    description: "",
+                    ability_script: ab_script.clone(),
+                    target_card_ids: [],
+                    target_player: -1i32,
+                    target_zone: .Battlefield,
+                    triggered_card_id: moved_id,
+                    triggered_card_controller: moved_ctrl,
+                    triggered_card_was_attacking: moved_was_attacking,
+                    triggered_defending_player: -1i32,
+                    trigger_life_amount: 0i32,
+                    delayed_remembered_ids: [],
+                    require_source_on_bf: false,
+                    is_optional: false,
+                    is_commander: false,
+                    x_paid: 0i32,
+                }
+                g.execute_ability_chain(st_item, ab_script, tokens)
+                continue
+            }
+
+            // Panharmonicon multiplier (e.g. Teysa Karlov doubles death triggers!)
+            let mult: u32 = if !watcher.is_emblem && (watcher_zone is .Battlefield) {
+                g.panharmonicon_multiplier(watcher_ctrl, "ChangesZone", moved_was_creature, from, dest)
+            } else {
+                1u32
+            }
+            let req_bf = is_pres.contains("StrictlySelf")
+            let desc = desc_raw.replace("CARDNAME", w_name).replace("NICKNAME", w_name)
+            let m: u32 = 0u32
+            while m < mult {
+                g.push_trigger_to_stack_ex(
+                    watcher_id,
+                    w_name,
+                    watcher_ctrl,
+                    moved_id,
+                    moved_ctrl,
+                    moved_was_attacking,
+                    -1i32,
+                    0i32,
+                    [],
+                    req_bf,
+                    desc,
+                    ab_script,
+                    !opt_dec.is_empty(),
+                )
+                m += 1u32
+            }
+        }
+    }
+    let _ = tokens
+}
+
+/// Fires Phase triggers (`BeginCombat`, `Upkeep`, `End of Turn`, `EndCombat`) and Phase DelayedTriggers.
+pub fn Game.check_phase_triggers(mut g: Game, phase: PhaseKind, tokens: Map<str, CardRulesData>) {
+    let phase_s = if phase is .Upkeep { "Upkeep" }
+        else if phase is .BeginCombat { "BeginCombat" }
+        else if phase is .EndCombat { "EndCombat" }
+        else if phase is .EndStep { "End of Turn" }
+        else { "" }
+    if phase_s.is_empty() { return }
+
+    let ap = g.active_player
+
+    // 1. DelayedTriggers matching this phase (e.g. Mobilize end-step sacrifice, Necropotence end-step return)
+    let dt_fire: Vec<DelayedTriggerInst> = []
+    let dt_keep: Vec<DelayedTriggerInst> = []
+    for dt in g.delayed_triggers {
+        if dt.mode == "Phase" && dt.phase_name == phase_s {
+            let p_ok = dt.valid_player.is_empty() || dt.valid_player == "Any"
+                || (dt.valid_player == "You" && dt.controller == ap)
+            if p_ok {
+                dt_fire.push(dt.clone())
+                if !dt.one_shot { dt_keep.push(dt.clone()) }
+                continue
+            }
+        }
+        dt_keep.push(dt.clone())
+    }
+    g.delayed_triggers = move dt_keep
+    for dt in dt_fire {
+        g.push_trigger_to_stack_ex(
+            dt.source_card_id,
+            dt.source_name,
+            dt.controller,
+            0u64,
+            dt.controller,
+            false,
+            -1i32,
+            0i32,
+            dt.remembered_ids,
+            false,
+            dt.description,
+            dt.execute_script,
+            false,
+        )
+    }
+
+    // 2. Card triggers with Mode$ Phase (indexed via TraitIndex!)
+    g.ensure_trait_index()
+    let cand_idxs = g.trait_index.trig_phase.clone()
+    for idx_w in cand_idxs {
+        if idx_w >= g.cards.len() { continue }
+        if !(g.cards[idx_w].zone is .Battlefield) || g.cards[idx_w].phased_out { continue }
+        if g.cards[idx_w].rules.triggers.is_empty() && g.cards[idx_w].rules.alt_triggers.is_empty() { continue }
+        let w = g.cards[idx_w].clone()
+        let w_id = w.id
+        let w_ctrl = w.controller
+        let w_name = w.active_name()
+        let trigs = if w.transformed && w.rules.has_alt_face { w.rules.alt_triggers.clone() } else { w.rules.triggers.clone() }
+
+        for tline in trigs {
+            let fp = parse_forge_params(tline)
+            if fp.get_str("Mode") != "Phase" { continue }
+            if fp.get_str("Phase") != phase_s { continue }
+            let vp = fp.get_str("ValidPlayer")
+            let player_ok = if vp.is_empty() || vp == "Any" { true }
+                else if vp == "You" { w_ctrl == ap }
+                else if vp == "Player.EnchantedController" {
+                    if g.find_card_idx(w.attached_to_card) is .Some(eidx) {
+                        g.cards[eidx].controller == ap
+                    } else { false }
+                } else { false }
+            if !player_ok { continue }
+
+            // Check CheckSVar$ (e.g. RaidTest: Count$$AttackersDeclared for Alesha!)
+            let chk = fp.get_str("CheckSVar")
+            if !chk.is_empty() {
+                let sv_val = g.eval_svar_i32(idx_w, chk, 0i32, false, 0i32)
+                let cmp = fp.get_str("SVarCompare")
+                if !compare_svar(sv_val, cmp) { continue }
+            }
+            // Check IsPresent$ (e.g. Territorial Hellkite `!attackedThisTurn+Self`)
+            let is_pres = fp.get_str("IsPresent")
+            if !is_pres.is_empty() {
+                let pv = w.prop_view(false)
+                let ct = w.active_card_type()
+                if !card_matches_valid_expr_full(pv, ct, w_name, is_pres, w_ctrl, w_id, w.attached_to_card, 0i32) {
+                    continue
+                }
+            }
+
+            let exec_k = fp.get_str("Execute")
+            let ab_script = w.get_svar(exec_k)
+            if ab_script.is_empty() { continue }
+
+            if fp.get_str("Static") == "True" {
+                let st_item = StackItem {
+                    id: 0u64,
+                    kind: .Triggered,
+                    source_card_id: w_id,
+                    source_name: w_name.clone(),
+                    controller: w_ctrl,
+                    description: "",
+                    ability_script: ab_script.clone(),
+                    target_card_ids: [],
+                    target_player: -1i32,
+                    target_zone: .Battlefield,
+                    triggered_card_id: 0u64,
+                    triggered_card_controller: w_ctrl,
+                    triggered_card_was_attacking: false,
+                    triggered_defending_player: -1i32,
+                    trigger_life_amount: 0i32,
+                    delayed_remembered_ids: [],
+                    require_source_on_bf: false,
+                    is_optional: false,
+                    is_commander: false,
+                    x_paid: 0i32,
+                }
+                g.execute_ability_chain(st_item, ab_script, tokens)
+                continue
+            }
+
+            let desc = fp.get_str("TriggerDescription").replace("CARDNAME", w_name).replace("NICKNAME", w_name)
+            g.push_trigger_to_stack_ex(
+                w_id,
+                w_name,
+                w_ctrl,
+                0u64,
+                w_ctrl,
+                false,
+                -1i32,
+                0i32,
+                [],
+                false,
+                desc,
+                ab_script,
+                !fp.get_str("OptionalDecider").is_empty(),
+            )
+        }
+    }
+}
+
+/// Fires Attacks triggers (+ K:Mobilize) and AttackersDeclared triggers (Caesar, Curse of Opulence).
+pub fn Game.check_attack_triggers(mut g: Game, attacker_ids: Vec<u64>, tokens: Map<str, CardRulesData>) {
+    if attacker_ids.is_empty() { return }
+    let active = g.active_player
+    g.attackers_declared_this_turn += attacker_ids.len().to_u32()
+
+    // 1. Individual creature Mode$ Attacks triggers + K:Mobilize:<N|X>
+    for aid in attacker_ids {
+        let .Some(aidx) = g.find_card_idx(aid) else { continue }
+        let card = g.cards[aidx].clone()
+        let pv = card.prop_view(false)
+        let ct = card.active_card_type()
+        let cname = card.active_name()
+        let def_player = card.attacking_player.to_i32()
+        let ctrl = card.controller
+
+        // K:Mobilize:<N|X> (Zurgo Stormrender Mobilize 1, Avenger of the Fallen Mobilize X!)
+        if !card.rules.mobilize_val.is_empty() {
+            let mob_s = card.rules.mobilize_val.clone()
+            let mob_n = g.eval_svar_i32(aidx, mob_s, 0i32, false, 0i32)
+            if mob_n > 0i32 {
+                let script = "DB$ Token | TokenScript$ r_1_1_warrior | TokenAmount$ $mob_n | TokenTapped$ True | TokenAttacking$ True | MobilizeSac$ True"
+                g.push_trigger_to_stack_ex(
+                    aid,
+                    cname,
+                    ctrl,
+                    aid,
+                    ctrl,
+                    true,
+                    def_player,
+                    0i32,
+                    [],
+                    false,
+                    "Mobilize $mob_n — Create $mob_n tapped and attacking 1/1 red Warrior tokens. Sacrifice them at the beginning of the next end step.",
+                    script,
+                    false,
+                )
+            }
+        }
+
+        let trigs = if card.transformed && card.rules.has_alt_face { card.rules.alt_triggers.clone() } else { card.rules.triggers.clone() }
+        for tline in trigs {
+            let fp = parse_forge_params(tline)
+            if fp.get_str("Mode") != "Attacks" { continue }
+            let valid_s = fp.get_str("ValidCard")
+            if !card_matches_valid_expr_full(pv, ct, cname, valid_s, ctrl, aid, card.attached_to_card, 0i32) {
+                continue
+            }
+            let exec_k = fp.get_str("Execute")
+            let ab_script = card.get_svar(exec_k)
+            if ab_script.is_empty() { continue }
+
+            if fp.get_str("Static") == "True" {
+                let st_item = StackItem {
+                    id: 0u64,
+                    kind: .Triggered,
+                    source_card_id: aid,
+                    source_name: cname.clone(),
+                    controller: ctrl,
+                    description: "",
+                    ability_script: ab_script.clone(),
+                    target_card_ids: [],
+                    target_player: -1i32,
+                    target_zone: .Battlefield,
+                    triggered_card_id: aid,
+                    triggered_card_controller: ctrl,
+                    triggered_card_was_attacking: true,
+                    triggered_defending_player: def_player,
+                    trigger_life_amount: 0i32,
+                    delayed_remembered_ids: [],
+                    require_source_on_bf: false,
+                    is_optional: false,
+                    is_commander: false,
+                    x_paid: 0i32,
+                }
+                g.execute_ability_chain(st_item, ab_script, tokens)
+                continue
+            }
+
+            let desc = fp.get_str("TriggerDescription").replace("CARDNAME", cname).replace("NICKNAME", cname)
+            g.push_trigger_to_stack_ex(
+                aid,
+                cname,
+                ctrl,
+                aid,
+                ctrl,
+                true,
+                def_player,
+                0i32,
+                [],
+                false,
+                desc,
+                ab_script,
+                false,
+            )
+        }
+    }
+
+    // 2. Mode$ AttackersDeclared triggers (indexed via TraitIndex!)
+    g.ensure_trait_index()
+    let attacked_players: Vec<u32> = []
+    for aid in attacker_ids {
+        if g.find_card_idx(aid) is .Some(aidx) {
+            let dp = g.cards[aidx].attacking_player
+            if !attacked_players.contains(dp) { attacked_players.push(dp) }
+        }
+    }
+    let ad_idxs = g.trait_index.trig_attackers_declared.clone()
+    for i in ad_idxs {
+        let trigs = g.cards[i].rules.triggers.clone()
+        if !trigs.is_empty() && (g.cards[i].zone is .Battlefield) && !g.cards[i].phased_out {
+            let c = g.cards[i].clone()
+            let cname = c.active_name()
+            let cid = c.id
+            let cctrl = c.controller
+            let att_p = c.attached_to_player
+            for tline in trigs {
+                let fp = parse_forge_params(tline)
+                if fp.get_str("Mode") != "AttackersDeclared" { continue }
+                let ap_s = fp.get_str("AttackingPlayer")
+                let at_s = fp.get_str("AttackedTarget")
+                let ok_ap = if ap_s.is_empty() { true } else if ap_s == "You" { cctrl == active } else { true }
+                let ok_at = if at_s.is_empty() {
+                    true
+                } else if at_s == "Player.EnchantedBy" {
+                    att_p >= 0i32 && attacked_players.contains(att_p.to_u32())
+                } else {
+                    true
+                }
+                if ok_ap && ok_at {
+                    let exec_k = fp.get_str("Execute")
+                    let ab_script = c.get_svar(exec_k)
+                    if !ab_script.is_empty() {
+                        let desc = fp.get_str("TriggerDescription").replace("CARDNAME", cname).replace("NICKNAME", cname)
+                        g.push_trigger_to_stack_ex(
+                            cid,
+                            cname,
+                            cctrl,
+                            0u64,
+                            active,
+                            false,
+                            -1i32,
+                            0i32,
+                            [],
+                            false,
+                            desc,
+                            ab_script,
+                            false,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Fires Mode$ DamageDone triggers (e.g. Terra, Herald of Hope; Mikaeus vs Humans).
+pub fn Game.check_damage_done_triggers(
+    mut g: Game,
+    source_id: u64,
+    target_player: u32,
+    amount: i32,
+    is_combat: bool,
+) {
+    if amount <= 0i32 { return }
+    g.ensure_trait_index()
+    if g.trait_index.trig_damage_done.is_empty() { return }
+    let .Some(sidx) = g.find_card_idx(source_id) else { return }
+    let src_pv = g.cards[sidx].prop_view(false)
+    let src_ct = g.cards[sidx].active_card_type()
+    let src_name = g.cards[sidx].active_name()
+    let src_ctrl = g.cards[sidx].controller
+
+    let cand_idxs = g.trait_index.trig_damage_done.clone()
+    for idx_w in cand_idxs {
+        if idx_w >= g.cards.len() { continue }
+        if !(g.cards[idx_w].zone is .Battlefield) || g.cards[idx_w].phased_out || g.cards[idx_w].rules.triggers.is_empty() { continue }
+        let w = g.cards[idx_w].clone()
+        let w_id = w.id
+        let w_ctrl = w.controller
+        let w_name = w.active_name()
+        for tline in w.rules.triggers {
+            let fp = parse_forge_params(tline)
+            if fp.get_str("Mode") != "DamageDone" { continue }
+            if fp.get_str("CombatDamage") == "True" && !is_combat { continue }
+            let vs = fp.get_str("ValidSource")
+            if !vs.is_empty() && !card_matches_valid_expr_full(src_pv, src_ct, src_name, vs, w_ctrl, w_id, w.attached_to_card, 0i32) {
+                continue
+            }
+            let vt = fp.get_str("ValidTarget")
+            let tgt_ok = if vt.is_empty() || vt == "Player" { true }
+                else if vt == "You" { target_player == w_ctrl }
+                else if vt == "Opponent" { target_player != w_ctrl }
+                else { false }
+            if !tgt_ok { continue }
+
+            let exec_k = fp.get_str("Execute")
+            let ab_script = w.get_svar(exec_k)
+            if ab_script.is_empty() { continue }
+            let desc = fp.get_str("TriggerDescription").replace("CARDNAME", w_name).replace("NICKNAME", w_name)
+            g.push_trigger_to_stack_ex(
+                w_id,
+                w_name,
+                w_ctrl,
+                source_id,
+                src_ctrl,
+                false,
+                target_player.to_i32(),
+                amount,
+                [],
+                false,
+                desc,
+                ab_script,
+                false,
+            )
+        }
+    }
+}
+
+/// Fires Mode$ Sacrificed triggers (e.g. Carmen, Cruel Skymarcher; Mirkwood Bats).
+pub fn Game.check_sacrificed_triggers(mut g: Game, sac_card_id: u64, sac_ctrl: u32) {
+    g.ensure_trait_index()
+    if g.trait_index.trig_sacrificed.is_empty() { return }
+    let .Some(sidx) = g.find_card_idx(sac_card_id) else { return }
+    let pv = g.cards[sidx].prop_view(false)
+    let ct = g.cards[sidx].active_card_type()
+    let sname = g.cards[sidx].active_name()
+
+    let cand_idxs = g.trait_index.trig_sacrificed.clone()
+    for idx_w in cand_idxs {
+        if idx_w >= g.cards.len() { continue }
+        if !(g.cards[idx_w].zone is .Battlefield) || g.cards[idx_w].phased_out || g.cards[idx_w].rules.triggers.is_empty() { continue }
+        let w = g.cards[idx_w].clone()
+        let w_id = w.id
+        let w_ctrl = w.controller
+        let w_name = w.active_name()
+        for tline in w.rules.triggers {
+            let fp = parse_forge_params(tline)
+            if fp.get_str("Mode") != "Sacrificed" { continue }
+            let vc = fp.get_str("ValidCard")
+            if !vc.is_empty() && !card_matches_valid_expr_full(pv, ct, sname, vc, w_ctrl, w_id, w.attached_to_card, 0i32) {
+                continue
+            }
+            let exec_k = fp.get_str("Execute")
+            let ab_script = w.get_svar(exec_k)
+            if ab_script.is_empty() { continue }
+            let desc = fp.get_str("TriggerDescription").replace("CARDNAME", w_name).replace("NICKNAME", w_name)
+            g.push_trigger_to_stack_ex(
+                w_id,
+                w_name,
+                w_ctrl,
+                sac_card_id,
+                sac_ctrl,
+                false,
+                -1i32,
+                0i32,
+                [],
+                false,
+                desc,
+                ab_script,
+                false,
+            )
+        }
+    }
+}
+
+/// Fires Mode$ TokenCreated triggers (e.g. Mirkwood Bats — fires once per token created!).
+pub fn Game.check_token_created_triggers(mut g: Game, token_card_id: u64, tok_ctrl: u32) {
+    g.ensure_trait_index()
+    if g.trait_index.trig_token_created.is_empty() { return }
+    let .Some(tidx) = g.find_card_idx(token_card_id) else { return }
+    let pv = g.cards[tidx].prop_view(false)
+    let ct = g.cards[tidx].active_card_type()
+    let tname = g.cards[tidx].active_name()
+
+    let cand_idxs = g.trait_index.trig_token_created.clone()
+    for idx_w in cand_idxs {
+        if idx_w >= g.cards.len() { continue }
+        if !(g.cards[idx_w].zone is .Battlefield) || g.cards[idx_w].phased_out || g.cards[idx_w].rules.triggers.is_empty() { continue }
+        let w = g.cards[idx_w].clone()
+        let w_id = w.id
+        let w_ctrl = w.controller
+        let w_name = w.active_name()
+        for tline in w.rules.triggers {
+            let fp = parse_forge_params(tline)
+            if fp.get_str("Mode") != "TokenCreated" { continue }
+            let vp = fp.get_str("ValidPlayer")
+            if vp == "You" && w_ctrl != tok_ctrl { continue }
+            let vt = fp.get_str("ValidToken")
+            if !vt.is_empty() && !card_matches_valid_expr_full(pv, ct, tname, vt, w_ctrl, w_id, w.attached_to_card, 0i32) {
+                continue
+            }
+            let exec_k = fp.get_str("Execute")
+            let ab_script = w.get_svar(exec_k)
+            if ab_script.is_empty() { continue }
+            let desc = fp.get_str("TriggerDescription").replace("CARDNAME", w_name).replace("NICKNAME", w_name)
+            g.push_trigger_to_stack_ex(
+                w_id,
+                w_name,
+                w_ctrl,
+                token_card_id,
+                tok_ctrl,
+                false,
+                -1i32,
+                0i32,
+                [],
+                false,
+                desc,
+                ab_script,
+                false,
+            )
+        }
+    }
+}
+
+/// Fires Mode$ LifeLost (Bloodthirsty Conqueror) and Mode$ LifeGained (Enduring Tenacity) triggers.
+pub fn Game.check_life_triggers(mut g: Game, affected_player: u32, amount: i32, is_gain: bool) {
+    if amount <= 0i32 || g.game_over { return }
+    g.ensure_trait_index()
+    let want_mode = if is_gain { "LifeGained" } else { "LifeLost" }
+    let cand_idxs = if is_gain { g.trait_index.trig_life_gained.clone() } else { g.trait_index.trig_life_lost.clone() }
+    if cand_idxs.is_empty() { return }
+    for idx_w in cand_idxs {
+        if idx_w >= g.cards.len() { continue }
+        if !(g.cards[idx_w].zone is .Battlefield) || g.cards[idx_w].phased_out || g.cards[idx_w].rules.triggers.is_empty() { continue }
+        let w = g.cards[idx_w].clone()
+        let w_id = w.id
+        let w_ctrl = w.controller
+        let w_name = w.active_name()
+        for tline in w.rules.triggers {
+            let fp = parse_forge_params(tline)
+            if fp.get_str("Mode") != want_mode { continue }
+            let vp = fp.get_str("ValidPlayer")
+            let p_ok = if vp == "You" { affected_player == w_ctrl }
+                else if vp == "Opponent" { affected_player != w_ctrl }
+                else { true }
+            if !p_ok { continue }
+            let exec_k = fp.get_str("Execute")
+            let ab_script = w.get_svar(exec_k)
+            if ab_script.is_empty() { continue }
+            let desc = fp.get_str("TriggerDescription").replace("CARDNAME", w_name).replace("NICKNAME", w_name)
+            g.push_trigger_to_stack_ex(
+                w_id,
+                w_name,
+                w_ctrl,
+                0u64,
+                affected_player,
+                false,
+                -1i32,
+                amount,
+                [],
+                false,
+                desc,
+                ab_script,
+                false,
+            )
+        }
+    }
+}
+
+/// Fires Mode$ CommitCrime triggers (e.g. Forsaken Miner in Graveyard when controller targets opponent!).
+pub fn Game.check_commit_crime_triggers(mut g: Game, criminal: u32) {
+    g.ensure_trait_index()
+    if g.trait_index.trig_commit_crime.is_empty() { return }
+    let cand_idxs = g.trait_index.trig_commit_crime.clone()
+    for idx_w in cand_idxs {
+        if idx_w >= g.cards.len() { continue }
+        if g.cards[idx_w].rules.triggers.is_empty() { continue }
+        let w = g.cards[idx_w].clone()
+        let w_id = w.id
+        let w_ctrl = if w.zone is .Battlefield { w.controller } else { w.owner }
+        let w_zone = w.zone
+        let w_name = w.active_name()
+        for tline in w.rules.triggers {
+            let fp = parse_forge_params(tline)
+            if fp.get_str("Mode") != "CommitCrime" { continue }
+            let tz_s = fp.get_str("TriggerZones")
+            if !tz_s.is_empty() && !zone_matches_str(w_zone, tz_s) { continue }
+            let vp = fp.get_str("ValidPlayer")
+            if vp == "You" && w_ctrl != criminal { continue }
+            let exec_k = fp.get_str("Execute")
+            let ab_script = w.get_svar(exec_k)
+            if ab_script.is_empty() { continue }
+            let desc = fp.get_str("TriggerDescription").replace("CARDNAME", w_name).replace("NICKNAME", w_name)
+            g.push_trigger_to_stack_ex(
+                w_id,
+                w_name,
+                w_ctrl,
+                w_id,
+                w_ctrl,
+                false,
+                -1i32,
+                0i32,
+                [],
+                false,
+                desc,
+                ab_script,
+                false,
+            )
+        }
+    }
+}
+
+/// Fires Mode$ Discarded triggers (e.g. Necropotence exiling discarded cards).
+pub fn Game.check_discarded_triggers(mut g: Game, discarded_id: u64, owner: u32) {
+    g.ensure_trait_index()
+    if g.trait_index.trig_discarded.is_empty() { return }
+    let .Some(didx) = g.find_card_idx(discarded_id) else { return }
+    let pv = g.cards[didx].prop_view(false)
+    let ct = g.cards[didx].active_card_type()
+    let dname = g.cards[didx].active_name()
+
+    let cand_idxs = g.trait_index.trig_discarded.clone()
+    for idx_w in cand_idxs {
+        if idx_w >= g.cards.len() { continue }
+        if !(g.cards[idx_w].zone is .Battlefield) || g.cards[idx_w].phased_out || g.cards[idx_w].rules.triggers.is_empty() { continue }
+        let w = g.cards[idx_w].clone()
+        let w_id = w.id
+        let w_ctrl = w.controller
+        let w_name = w.active_name()
+        for tline in w.rules.triggers {
+            let fp = parse_forge_params(tline)
+            if fp.get_str("Mode") != "Discarded" { continue }
+            let vc = fp.get_str("ValidCard")
+            if !vc.is_empty() && !card_matches_valid_expr_full(pv, ct, dname, vc, w_ctrl, w_id, w.attached_to_card, 0i32) {
+                continue
+            }
+            let exec_k = fp.get_str("Execute")
+            let ab_script = w.get_svar(exec_k)
+            if ab_script.is_empty() { continue }
+            let desc = fp.get_str("TriggerDescription").replace("CARDNAME", w_name).replace("NICKNAME", w_name)
+            g.push_trigger_to_stack_ex(
+                w_id,
+                w_name,
+                w_ctrl,
+                discarded_id,
+                owner,
+                false,
+                -1i32,
+                0i32,
+                [],
+                false,
+                desc,
+                ab_script,
+                false,
+            )
+        }
+    }
+}
+
+/// Validates legal targets for a trigger before putting it on the stack (MTG 603.3d),
+/// computes dynamic X SVars (e.g. Alesha/Carmen cmcLEX), pushes onto stack, logs telemetry,
+/// and triggers CommitCrime if an opponent or opponent's object was targeted!
+pub fn Game.push_trigger_to_stack_ex(
+    mut g: Game,
+    source_id: u64,
+    source_name: str,
+    controller: u32,
+    triggered_card_id: u64,
+    triggered_card_controller: u32,
+    triggered_card_was_attacking: bool,
+    triggered_defending_player: i32,
+    trigger_life_amount: i32,
+    delayed_remembered_ids: Vec<u64>,
+    require_source_on_bf: bool,
+    desc: str,
+    ab_script: str,
+    is_optional: bool,
+) {
+    g.recompute_continuous_layers()
+    let fp = parse_forge_params(ab_script)
+    let valid_tgts = fp.get_str("ValidTgts")
+    let tgt_min_s = fp.get_str("TargetMin")
+    let tgt_max_s = fp.get_str("TargetMax")
+    let origin_s = fp.get_str("Origin")
+    let cost_s = fp.get_str("Cost")
+
+    let tgt_min: u32 = if tgt_min_s.is_empty() { 1u32 } else { parse_u32_simple(tgt_min_s) }
+    let tgt_max: u32 = if tgt_max_s.is_empty() { 1u32 } else { parse_u32_simple(tgt_max_s) }
+
+    // Evaluate X SVar on source for dynamic target predicates (e.g. Alesha/Carmen cmcLEX!)
+    let x_val: i32 = if g.find_card_idx(source_id) is .Some(sidx) {
+        g.eval_svar_i32(sidx, "X", trigger_life_amount, triggered_card_was_attacking, 0i32)
+    } else {
+        0i32
+    }
+
+    let target_card_ids: Vec<u64> = []
+    let target_player: i32 = -1i32
+    let target_zone: ZoneKind = if origin_s == "Graveyard" { .Graveyard }
+        else if origin_s == "Hand" { .Hand }
+        else if origin_s == "Exile" { .Exile }
+        else { .Battlefield }
+    let committed_crime: bool = false
+
+    if !valid_tgts.is_empty() {
+        if valid_tgts == "Player" || valid_tgts == "Opponent" || valid_tgts == "Player.Opponent" {
+            let opp = g.lowest_life_opponent(controller)
+            if opp < 0i32 { return }
+            target_player = opp
+            if opp.to_u32() != controller { committed_crime = true }
+        } else {
+            let tgt_owner_filter = fp.get_str("TargetsWithDefinedController")
+            let legal: Vec<u64> = []
+            let ci: u64 = 0u64
+            while ci < g.cards.len() {
+                let cand = g.cards[ci]
+                if cand.zone == target_zone && !cand.phased_out {
+                    let owner_ok = if tgt_owner_filter == "TriggeredCardController" {
+                        cand.owner == triggered_card_controller
+                    } else {
+                        true
+                    }
+                    if owner_ok {
+                        let pv = cand.prop_view(false)
+                        let ct = cand.active_card_type()
+                        if card_matches_valid_expr_full(pv, ct, cand.active_name(), valid_tgts, controller, source_id, 0u64, x_val) {
+                            legal.push(cand.id)
+                        }
+                    }
+                }
+                ci += 1u64
+            }
+            if legal.len() < tgt_min.to_u64() {
+                return
+            }
+            if !legal.is_empty() {
+                let chosen = choose_best_reanim_targets(g, source_name, legal, tgt_max)
+                for cid in chosen {
+                    if g.find_card_idx(cid) is .Some(tci) {
+                        let tc = g.cards[tci]
+                        let is_opp = if tc.zone is .Battlefield { tc.controller != controller } else { tc.owner != controller }
+                        if is_opp { committed_crime = true }
+                    }
+                }
+                target_card_ids = move chosen
+            }
+        }
+    }
+
+    // Optional mana-cost trigger check (e.g. Alesha's WB WB, Forsaken Miner's B, Terra's 2):
+    // Note: if it's Forsaken Miner or Terra with an optional mana cost, allow it onto the stack
+    // if controller can afford it NOW (or will be able to pay at resolution for Forsaken Miner!).
+    if !cost_s.is_empty() && !cost_s.contains("Sac<") {
+        let cs = parse_cost_spec(cost_s)
+        let is_miner = source_name == "Forsaken Miner"
+        if !cs.mana.no_cost && cs.mana.cmc > 0u32 && !is_miner {
+            if !g.can_afford_cost(controller, cs.mana) {
+                return
+            }
+        }
+    }
+
+    let sid = g.next_stack_id
+    g.next_stack_id += 1u64
+    g.stack.push(StackItem {
+        id: sid,
+        kind: .Triggered,
+        source_card_id: source_id,
+        source_name: source_name.clone(),
+        controller,
+        description: desc.clone(),
+        ability_script: ab_script.clone(),
+        target_card_ids: move target_card_ids,
+        target_player,
+        target_zone,
+        triggered_card_id,
+        triggered_card_controller,
+        triggered_card_was_attacking,
+        triggered_defending_player,
+        trigger_life_amount,
+        delayed_remembered_ids: delayed_remembered_ids.clone(),
+        require_source_on_bf,
+        is_optional,
+        is_commander: false,
+        x_paid: 0i32,
+    })
+
+    if g.tracking_active {
+        let ci = controller.to_u64()
+        g.players[ci].telemetry.triggers_fired += 1u32
+        g.players[ci].telemetry.inc_trigger(source_name)
+        let pname = g.players[ci].name.clone()
+        let tdesc = trim_trace(desc, 90u64)
+        g.trace("Trigger: $pname <- $source_name ($tdesc)")
+    }
+
+    // MTG CR 700.13: Putting a targeted ability onto the stack targeting an opponent commits a crime!
+    if committed_crime {
+        g.check_commit_crime_triggers(controller)
+    }
+}
+
+pub fn choose_best_reanim_targets(g: Game, source_name: str, legal: Vec<u64>, max_count: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if max_count == 0u32 || legal.is_empty() { return move out }
+    let prefer_name: str = if source_name == "Reveillark" { "Karmic Guide" }
+        else if source_name == "Karmic Guide" { "Reveillark" }
+        else { "" }
+    let used: Vec<bool> = []
+    let u: u64 = 0u64
+    while u < legal.len() { used.push(false); u += 1u64 }
+
+    if !prefer_name.is_empty() {
+        let i: u64 = 0u64
+        while i < legal.len() && out.len() < max_count.to_u64() {
+            if g.find_card_idx(legal[i]) is .Some(ci) {
+                if g.cards[ci].active_name() == prefer_name {
+                    out.push(legal[i])
+                    used[i] = true
+                }
+            }
+            i += 1u64
+        }
+    }
+    while out.len() < max_count.to_u64() {
+        let best_i: i64 = -1i64
+        let best_score: i64 = -1000i64
+        let i: u64 = 0u64
+        while i < legal.len() {
+            if !used[i] {
+                if g.find_card_idx(legal[i]) is .Some(ci) {
+                    let c = g.cards[ci]
+                    let sc: i64 = c.rules.mana_cost.cmc.to_i64() * 10i64 + c.net_power().to_i64()
+                        + (if c.active_name() == "Gray Merchant of Asphodel" || c.active_name() == "Archon of Cruelty" { 100i64 } else { 0i64 })
+                    if sc > best_score {
+                        best_score = sc
+                        best_i = i.to_i64()
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if best_i < 0i64 { break }
+        let bi = best_i.to_u64()
+        used[bi] = true
+        out.push(legal[bi])
+    }
+    move out
+}

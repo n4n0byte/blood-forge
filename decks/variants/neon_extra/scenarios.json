@@ -1,0 +1,226 @@
+{
+  "name": "Caesar Mardu Aristocrats & Graveyard Mechanics Proof Suite",
+  "scenarios": [
+    {
+      "name": "caesar_carmen_zurgo_mirkwood_engine",
+      "description": "Attacking triggers Caesar (sacrificing Bloodghast to create 2 attacking Soldiers + burn), Zurgo Stormrender (Mobilize 1), Carmen, Cruel Skymarcher (growing from sacrifices and reanimating Stitcher's Supplier from graveyard), and Mirkwood Bats draining on token creation and end-step sacrifices.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 201,
+      "state": [
+        "turn=5",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=40",
+        "p1life=40",
+        "p0battlefield=Caesar, Legion's Emperor;Zurgo Stormrender;Mirkwood Bats;Carmen, Cruel Skymarcher;Bloodghast;Swamp;Plains;Mountain;Swamp",
+        "p0graveyard=Stitcher's Supplier",
+        "p0hand=",
+        "p0library=Swamp;Plains;Mountain;Swamp;Plains;Mountain",
+        "p1battlefield=",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "assertions": {
+        "min_reanimations": 1,
+        "reanimated_cards": ["Stitcher's Supplier"],
+        "min_sacrifices": 2,
+        "min_triggers_from": {
+          "Caesar, Legion's Emperor": 2,
+          "Zurgo Stormrender": 2,
+          "Carmen, Cruel Skymarcher": 2,
+          "Mirkwood Bats": 4
+        },
+        "cards_on_battlefield": ["Caesar, Legion's Emperor", "Carmen, Cruel Skymarcher", "Stitcher's Supplier"],
+        "min_opponent_life_lost": 20
+      }
+    },
+    {
+      "name": "karmic_guide_reveillark_sephiroth_infinite_loop",
+      "description": "Deterministic infinite loop proof: Umbral Collar Zealot sacrifices Karmic Guide and Reveillark repeatedly (each returning the other from GY to BF), triggering Sephiroth, Fabled SOLDIER 4 times to drain the opponent and transform into Sephiroth, One-Winged Angel.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 202,
+      "after_actions": "pass",
+      "state": [
+        "turn=6",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=30",
+        "p1life=40",
+        "p0battlefield=Umbral Collar Zealot;Sephiroth, Fabled SOLDIER;Karmic Guide;Reveillark",
+        "p0graveyard=",
+        "p0hand=",
+        "p0library=Swamp;Plains;Mountain;Swamp;Plains;Mountain;Swamp;Plains",
+        "p1battlefield=Wall of Denial;Wall of Denial",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "actions": [
+        { "type": "activate", "card": "Umbral Collar Zealot", "sacrifice": "Karmic Guide" },
+        { "type": "activate", "card": "Umbral Collar Zealot", "sacrifice": "Reveillark" },
+        { "type": "activate", "card": "Umbral Collar Zealot", "sacrifice": "Karmic Guide" },
+        { "type": "activate", "card": "Umbral Collar Zealot", "sacrifice": "Reveillark" }
+      ],
+      "assertions": {
+        "min_sacrifices": 4,
+        "min_reanimations": 4,
+        "reanimated_cards": ["Karmic Guide", "Reveillark"],
+        "min_triggers_from": {
+          "Reveillark": 2,
+          "Karmic Guide": 2,
+          "Sephiroth, Fabled SOLDIER": 4
+        },
+        "min_opponent_life_lost": 4,
+        "cards_on_battlefield": ["Umbral Collar Zealot", "Sephiroth, One-Winged Angel", "Karmic Guide", "Reveillark"]
+      }
+    },
+    {
+      "name": "warren_soultrader_forsaken_miner_crime_loop_lethal",
+      "description": "Deterministic infinite combo lethal proof: Warren Soultrader sacrifices Forsaken Miner to make a Treasure; Blood Artist targets opponent (committing a crime + offsetting life loss); Forsaken Miner returns from graveyard using Treasure mana; loop kills opponent through blockers.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 203,
+      "after_actions": "pass",
+      "state": [
+        "turn=5",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=20",
+        "p1life=3",
+        "p0battlefield=Warren Soultrader;Forsaken Miner;Blood Artist;Swamp",
+        "p0graveyard=",
+        "p0hand=",
+        "p0library=Swamp;Swamp;Swamp;Swamp;Swamp",
+        "p1battlefield=Wall of Denial;Wall of Denial;Wall of Denial",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "actions": [
+        { "type": "activate", "card": "Warren Soultrader", "sacrifice": "Forsaken Miner" },
+        { "type": "activate", "card": "Warren Soultrader", "sacrifice": "Forsaken Miner" },
+        { "type": "activate", "card": "Warren Soultrader", "sacrifice": "Forsaken Miner" }
+      ],
+      "assertions": {
+        "min_sacrifices": 3,
+        "min_reanimations": 2,
+        "reanimated_cards": ["Forsaken Miner"],
+        "min_triggers_from": {
+          "Blood Artist": 3,
+          "Forsaken Miner": 2
+        },
+        "max_opponent_life": 0,
+        "player_won": true
+      }
+    },
+    {
+      "name": "avenger_of_the_fallen_elspeth_graveyard_surge",
+      "description": "Graveyard-to-token aristocrats payoff: 3 creature cards in graveyard give Avenger of the Fallen Mobilize 3, doubled by Elspeth, Storm Slayer into 6 attacking Warrior tokens; Mirkwood Bats and Zulaport Cutthroat drain on token creation and end-step sacrifices.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 204,
+      "state": [
+        "turn=5",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=40",
+        "p1life=40",
+        "p0battlefield=Avenger of the Fallen;Elspeth, Storm Slayer|Counters:LOYALTY=5;Mirkwood Bats;Zulaport Cutthroat;Swamp;Plains;Mountain;Swamp",
+        "p0graveyard=Stitcher's Supplier;Blood Artist;Forsaken Miner",
+        "p0hand=",
+        "p0library=Swamp;Plains;Mountain;Swamp;Plains;Mountain",
+        "p1battlefield=",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "assertions": {
+        "min_sacrifices": 6,
+        "min_triggers_from": {
+          "Avenger of the Fallen": 2,
+          "Mirkwood Bats": 12,
+          "Zulaport Cutthroat": 6
+        },
+        "min_opponent_life_lost": 24
+      }
+    },
+    {
+      "name": "victimize_sac_double_reanimation_engine",
+      "description": "Casting Victimize sacrifices Stitcher's Supplier (milling 3 and triggering Marionette Apprentice drain) to reanimate BOTH Zurgo Stormrender and Sephiroth, Fabled SOLDIER from the graveyard onto the battlefield.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 205,
+      "state": [
+        "turn=4",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=40",
+        "p1life=40",
+        "p0battlefield=Stitcher's Supplier;Marionette Apprentice;Swamp;Swamp;Plains;Mountain",
+        "p0graveyard=Zurgo Stormrender;Sephiroth, Fabled SOLDIER",
+        "p0hand=Victimize",
+        "p0library=Swamp;Plains;Mountain;Swamp;Plains;Mountain",
+        "p1battlefield=",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "assertions": {
+        "min_sacrifices": 1,
+        "min_reanimations": 2,
+        "reanimated_cards": ["Zurgo Stormrender", "Sephiroth, Fabled SOLDIER"],
+        "min_triggers_from": {
+          "Stitcher's Supplier": 1,
+          "Marionette Apprentice": 1
+        },
+        "cards_on_battlefield": ["Zurgo Stormrender", "Sephiroth, Fabled SOLDIER", "Marionette Apprentice"],
+        "min_opponent_life_lost": 1
+      }
+    },
+    {
+      "name": "bloodthirsty_conqueror_enduring_tenacity_aristocrats_kill",
+      "description": "Deterministic noncombat aristocrats lifedrain combo proof: sacrificing Stitcher's Supplier to Umbral Collar Zealot fires Blood Artist, starting the automatic Bloodthirsty Conqueror + Enduring Tenacity infinite drain loop to take opponent from 40 to 0 life through blockers.",
+      "format": "Constructed",
+      "turns_to_run": 1,
+      "seed": 206,
+      "after_actions": "pass",
+      "state": [
+        "turn=6",
+        "activeplayer=p0",
+        "activephase=MAIN1",
+        "removesummoningsickness=true",
+        "p0life=20",
+        "p1life=40",
+        "p0battlefield=Umbral Collar Zealot;Stitcher's Supplier;Blood Artist;Bloodthirsty Conqueror;Enduring Tenacity",
+        "p0graveyard=",
+        "p0hand=",
+        "p0library=Swamp;Plains;Mountain;Swamp;Plains;Mountain",
+        "p1battlefield=Wall of Denial;Wall of Denial;Wall of Denial",
+        "p1graveyard=",
+        "p1hand=",
+        "p1library=Wastes;Wastes;Wastes;Wastes;Wastes"
+      ],
+      "actions": [
+        { "type": "activate", "card": "Umbral Collar Zealot", "sacrifice": "Stitcher's Supplier" }
+      ],
+      "assertions": {
+        "min_sacrifices": 1,
+        "min_triggers_from": {
+          "Blood Artist": 1,
+          "Bloodthirsty Conqueror": 20,
+          "Enduring Tenacity": 20
+        },
+        "max_opponent_life": 0,
+        "player_won": true
+      }
+    }
+  ]
+}

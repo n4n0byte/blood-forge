@@ -1,0 +1,50 @@
+{
+  "ok": true,
+  "valid": true,
+  "deck_name": "Caesar Mardu Aristocrats Graveyard",
+  "deck_path": "/Users/fyrewater/.t3/projects/mardu-mtg/decks/variants/neon_extra/deck.dck",
+  "format": "Commander",
+  "commanders": [
+    "Caesar, Legion\u0027s Emperor"
+  ],
+  "color_identity": "RWB",
+  "total_cards": 100,
+  "commander_cards": 1,
+  "main_cards": 99,
+  "avg_nonland_cmc": 3.45,
+  "creatures_power_le_2": 21,
+  "mana_curve": {
+    "0": 0,
+    "1": 6,
+    "2": 16,
+    "3": 15,
+    "4": 13,
+    "5": 8,
+    "6+": 7
+  },
+  "card_types": {
+    "Land": 35,
+    "Creature": 32,
+    "Instant": 5,
+    "Sorcery": 7,
+    "Artifact": 7,
+    "Enchantment": 13,
+    "Planeswalker": 4,
+    "Battle": 0
+  },
+  "color_pips": {
+    "W": 26,
+    "U": 0,
+    "B": 64,
+    "R": 6,
+    "G": 0,
+    "C": 0
+  },
+  "missing_cards": [],
+  "illegal_cards": [],
+  "color_identity_violations": [],
+  "unsupported_cards": [],
+  "ai_flagged_cards": [],
+  "errors": [],
+  "warnings": []
+}

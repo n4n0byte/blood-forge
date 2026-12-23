@@ -1,0 +1,1205 @@
+namespace blood_forge
+
+// =============================================================================
+// Forge 2.0.16 Card Types, Colors, Mana Costs, and Card Script Parser
+// Includes bitmask CoreType/Supertype + O(1) is_saga + ForgeFastHooks fast_has_subtype
+// =============================================================================
+
+// Color bitmask constants matching Forge MagicColor / ColorSet
+pub const COLOR_WHITE: u8 = 1u8
+pub const COLOR_BLUE: u8 = 2u8
+pub const COLOR_BLACK: u8 = 4u8
+pub const COLOR_RED: u8 = 8u8
+pub const COLOR_GREEN: u8 = 16u8
+
+/// Exact 32-entry table matching forge.card.ColorSet.toString() for masks 0..31.
+const COLOR_SET_NAMES: [str; 32] = [
+    "C", "W", "U", "WU", "B", "WB", "UB", "WUB",
+    "R", "RW", "UR", "URW", "BR", "RWB", "UBR", "WUBR",
+    "G", "GW", "GU", "GWU", "BG", "WBG", "BGU", "GWUB",
+    "RG", "RGW", "GUR", "RGWU", "BRG", "BRGW", "UBRG", "WUBRG",
+]
+
+pub fn color_mask_to_str(mask: u8) -> str {
+    let idx: u64 = (mask & 31u8).to_u64()
+    COLOR_SET_NAMES[idx].clone()
+}
+
+// CoreType bitflags
+pub const TYPE_LAND: u32 = 1u32
+pub const TYPE_CREATURE: u32 = 2u32
+pub const TYPE_INSTANT: u32 = 4u32
+pub const TYPE_SORCERY: u32 = 8u32
+pub const TYPE_ARTIFACT: u32 = 16u32
+pub const TYPE_ENCHANTMENT: u32 = 32u32
+pub const TYPE_PLANESWALKER: u32 = 64u32
+pub const TYPE_BATTLE: u32 = 128u32
+pub const TYPE_KINDRED: u32 = 256u32
+
+// Supertype bitflags
+pub const SUPER_BASIC: u16 = 1u16
+pub const SUPER_LEGENDARY: u16 = 2u16
+pub const SUPER_SNOW: u16 = 4u16
+pub const SUPER_WORLD: u16 = 8u16
+
+// Keyword bitflags for hot-path combat/rules checks
+pub const KW_FIRST_STRIKE: u32 = 1u32
+pub const KW_DOUBLE_STRIKE: u32 = 2u32
+pub const KW_FLYING: u32 = 4u32
+pub const KW_DEATHTOUCH: u32 = 8u32
+pub const KW_DEFENDER: u32 = 16u32
+pub const KW_SHROUD: u32 = 32u32
+pub const KW_HEXPROOF: u32 = 64u32
+pub const KW_HASTE: u32 = 128u32
+pub const KW_VIGILANCE: u32 = 256u32
+pub const KW_LIFELINK: u32 = 512u32
+pub const KW_TRAMPLE: u32 = 1024u32
+pub const KW_INDESTRUCTIBLE: u32 = 2048u32
+pub const KW_FLASH: u32 = 4096u32
+pub const KW_MENACE: u32 = 8192u32
+pub const KW_REACH: u32 = 16384u32
+pub const KW_PROT_BLACK: u32 = 32768u32
+pub const KW_CHANGELING: u32 = 65536u32
+pub const KW_DECAYED: u32 = 131072u32
+pub const KW_UNDYING: u32 = 262144u32
+pub const KW_PERSIST: u32 = 524288u32
+pub const KW_INTIMIDATE: u32 = 1048576u32
+pub const KW_MUST_ATTACK: u32 = 2097152u32
+pub const KW_CANT_BLOCK: u32 = 4194304u32
+
+pub struct CardTypeInfo {
+    pub core_types: u32
+    pub supertypes: u16
+    pub subtypes: Vec<str>
+    pub is_saga: bool
+    pub all_creature_types: bool
+}
+
+pub fn CardTypeInfo.empty() -> CardTypeInfo {
+    CardTypeInfo {
+        core_types: 0u32,
+        supertypes: 0u16,
+        subtypes: [],
+        is_saga: false,
+        all_creature_types: false,
+    }
+}
+
+pub fn CardTypeInfo.is_land(ct: CardTypeInfo) -> bool { (ct.core_types & TYPE_LAND) != 0u32 }
+pub fn CardTypeInfo.is_creature(ct: CardTypeInfo) -> bool { (ct.core_types & TYPE_CREATURE) != 0u32 }
+pub fn CardTypeInfo.is_instant(ct: CardTypeInfo) -> bool { (ct.core_types & TYPE_INSTANT) != 0u32 }
+pub fn CardTypeInfo.is_sorcery(ct: CardTypeInfo) -> bool { (ct.core_types & TYPE_SORCERY) != 0u32 }
+pub fn CardTypeInfo.is_artifact(ct: CardTypeInfo) -> bool { (ct.core_types & TYPE_ARTIFACT) != 0u32 }
+pub fn CardTypeInfo.is_enchantment(ct: CardTypeInfo) -> bool { (ct.core_types & TYPE_ENCHANTMENT) != 0u32 }
+pub fn CardTypeInfo.is_planeswalker(ct: CardTypeInfo) -> bool { (ct.core_types & TYPE_PLANESWALKER) != 0u32 }
+pub fn CardTypeInfo.is_battle(ct: CardTypeInfo) -> bool { (ct.core_types & TYPE_BATTLE) != 0u32 }
+pub fn CardTypeInfo.is_basic(ct: CardTypeInfo) -> bool { (ct.supertypes & SUPER_BASIC) != 0u16 }
+pub fn CardTypeInfo.is_legendary(ct: CardTypeInfo) -> bool { (ct.supertypes & SUPER_LEGENDARY) != 0u16 }
+
+pub fn CardTypeInfo.is_permanent(ct: CardTypeInfo) -> bool {
+    (ct.core_types & (TYPE_LAND | TYPE_CREATURE | TYPE_ARTIFACT | TYPE_ENCHANTMENT | TYPE_PLANESWALKER | TYPE_BATTLE)) != 0u32
+}
+
+pub fn CardTypeInfo.is_historic(ct: CardTypeInfo) -> bool {
+    ct.is_artifact() || ct.is_legendary() || ct.is_saga
+}
+
+/// Equivalent to ForgeFastHooks.fastHasSubtype + OptimizeForgeClasses.patchCardType.
+/// Returns true if subtype matches, avoiding case-folding allocations on simple MixedCase queries.
+pub fn CardTypeInfo.fast_has_subtype(ct: CardTypeInfo, query: str) -> bool {
+    for st in ct.subtypes {
+        if st == query { return true }
+    }
+    if ct.all_creature_types {
+        // Changeling has all creature types (simplified check: any non-land/non-enchantment subtype)
+        if query != "Plains" && query != "Island" && query != "Swamp" && query != "Mountain" && query != "Forest" && query != "Saga" && query != "Aura" && query != "Equipment" {
+            return true
+        }
+    }
+    if ct.subtypes.is_empty() { return false }
+    // Fast-path: if query is already single MixedCase word (e.g. "Zombie", "Warrior", "Saga"),
+    // exact match miss guarantees false without case-folding allocation.
+    let qb: [u8] = query
+    let n: u64 = qb.len()
+    if n > 0u64 {
+        let c0: u8 = qb[0]
+        if c0 >= 'A' && c0 <= 'Z' {
+            let simple: bool = true
+            let i: u64 = 1u64
+            while i < n {
+                let ci: u8 = qb[i]
+                if ci < 'a' || ci > 'z' {
+                    simple = false
+                    break
+                }
+                i += 1u64
+            }
+            if simple { return false }
+        }
+    }
+    // Fallback case-insensitive comparison
+    for st in ct.subtypes {
+        if ascii_eq_ignore_case(st, query) { return true }
+    }
+    false
+}
+
+pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() { return false }
+    let i: u64 = 0u64
+    while i < ab.len() {
+        let ca: u8 = if ab[i] >= 'A' && ab[i] <= 'Z' { ab[i] + 32u8 } else { ab[i] }
+        let cb: u8 = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn ascii_contains_ignore_case(hay: str, needle: str) -> bool {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    let hn: u64 = hb.len()
+    let nn: u64 = nb.len()
+    if nn == 0u64 { return true }
+    if nn > hn { return false }
+    let limit: u64 = hn - nn
+    let i: u64 = 0u64
+    while i <= limit {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < nn {
+            let ca: u8 = if hb[i + j] >= 'A' && hb[i + j] <= 'Z' { hb[i + j] + 32u8 } else { hb[i + j] }
+            let cb: u8 = if nb[j] >= 'A' && nb[j] <= 'Z' { nb[j] + 32u8 } else { nb[j] }
+            if ca != cb {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+@derive(Copy, Eq)
+pub struct ManaCostInfo {
+    pub generic: u32
+    pub pip_w: u32
+    pub pip_u: u32
+    pub pip_b: u32
+    pub pip_r: u32
+    pub pip_g: u32
+    pub pip_c: u32
+    pub hybrid_wb: u32
+    pub cmc: u32
+    pub color_mask: u8
+    pub has_x: bool
+    pub no_cost: bool
+}
+
+pub fn ManaCostInfo.zero() -> ManaCostInfo {
+    ManaCostInfo {
+        generic: 0u32,
+        pip_w: 0u32,
+        pip_u: 0u32,
+        pip_b: 0u32,
+        pip_r: 0u32,
+        pip_g: 0u32,
+        pip_c: 0u32,
+        hybrid_wb: 0u32,
+        cmc: 0u32,
+        color_mask: 0u8,
+        has_x: false,
+        no_cost: false,
+    }
+}
+
+/// Parses Forge ManaCost string like "1 R W B", "2/W", "WB", "W/P", "no cost", "X B B B".
+pub fn parse_mana_cost(raw: str) -> ManaCostInfo {
+    let mc = ManaCostInfo.zero()
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "no cost" {
+        mc.no_cost = true
+        return mc
+    }
+    let b: [u8] = trimmed
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (b[i] == ' ' || b[i] == '\t') { i += 1u64 }
+        if i >= n { break }
+        let start: u64 = i
+        while i < n && b[i] != ' ' && b[i] != '\t' { i += 1u64 }
+        let tok: view str = trimmed[start..i]
+        parse_mana_shard(tok, mut mc)
+    }
+    mc
+}
+
+priv fn parse_mana_shard(tok: str, mut mc: ManaCostInfo) {
+    let tb: [u8] = tok
+    let n: u64 = tb.len()
+    if n == 0u64 { return }
+    if tok == "X" || tok == "Y" || tok == "Z" {
+        mc.has_x = true
+        return
+    }
+    // Check if pure decimal digits (generic mana)
+    let all_digits: bool = true
+    let val: u32 = 0u32
+    let k: u64 = 0u64
+    while k < n {
+        let ch: u8 = tb[k]
+        if ch >= '0' && ch <= '9' {
+            val = val * 10u32 + (ch - '0').to_u32()
+        } else {
+            all_digits = false
+            break
+        }
+        k += 1u64
+    }
+    if all_digits {
+        mc.generic += val
+        mc.cmc += val
+        return
+    }
+    if tok == "W" {
+        mc.pip_w += 1u32
+        mc.cmc += 1u32
+        mc.color_mask |= COLOR_WHITE
+        return
+    }
+    if tok == "U" {
+        mc.pip_u += 1u32
+        mc.cmc += 1u32
+        mc.color_mask |= COLOR_BLUE
+        return
+    }
+    if tok == "B" {
+        mc.pip_b += 1u32
+        mc.cmc += 1u32
+        mc.color_mask |= COLOR_BLACK
+        return
+    }
+    if tok == "R" {
+        mc.pip_r += 1u32
+        mc.cmc += 1u32
+        mc.color_mask |= COLOR_RED
+        return
+    }
+    if tok == "G" {
+        mc.pip_g += 1u32
+        mc.cmc += 1u32
+        mc.color_mask |= COLOR_GREEN
+        return
+    }
+    if tok == "C" || tok == "S" {
+        if tok == "C" { mc.pip_c += 1u32 }
+        mc.cmc += 1u32
+        return
+    }
+    // Hybrid / Phyrexian / Twobrid shards (e.g., "WB", "W/B", "2/W", "2W", "BP", "B/P", "CW", "GW")
+    let has_2: bool = false
+    let has_w: bool = false
+    let has_u: bool = false
+    let has_b: bool = false
+    let has_r: bool = false
+    let has_g: bool = false
+    let has_c: bool = false
+    let j: u64 = 0u64
+    while j < n {
+        let ch: u8 = tb[j]
+        if ch == '2' { has_2 = true }
+        else if ch == 'W' { has_w = true }
+        else if ch == 'U' { has_u = true }
+        else if ch == 'B' { has_b = true }
+        else if ch == 'R' { has_r = true }
+        else if ch == 'G' { has_g = true }
+        else if ch == 'C' { has_c = true }
+        j += 1u64
+    }
+    if has_2 { mc.cmc += 2u32 } else { mc.cmc += 1u32 }
+    if has_w { mc.pip_w += 1u32; mc.color_mask |= COLOR_WHITE }
+    if has_u { mc.pip_u += 1u32; mc.color_mask |= COLOR_BLUE }
+    if has_b { mc.pip_b += 1u32; mc.color_mask |= COLOR_BLACK }
+    if has_r { mc.pip_r += 1u32; mc.color_mask |= COLOR_RED }
+    if has_g { mc.pip_g += 1u32; mc.color_mask |= COLOR_GREEN }
+    if has_c { mc.pip_c += 1u32 }
+    if has_w && has_b { mc.hybrid_wb += 1u32 }
+}
+
+/// Parsed compound Forge activation/trigger cost (mana + T + PayLife + Sac + SubCounter + AddCounter + Discard).
+pub struct CostSpec {
+    pub mana: ManaCostInfo
+    pub requires_tap: bool
+    pub pay_life: i32
+    pub has_sac: bool
+    pub sac_count: u32
+    pub sac_is_x: bool
+    pub sac_valid: str
+    pub has_sub_counter: bool
+    pub sub_counter_type: str
+    pub sub_counter_num: i32
+    pub has_add_counter: bool
+    pub add_counter_type: str
+    pub add_counter_num: i32
+    pub has_discard: bool
+    pub discard_num: u32
+}
+
+pub fn CostSpec.zero() -> CostSpec {
+    CostSpec {
+        mana: ManaCostInfo.zero(),
+        requires_tap: false,
+        pay_life: 0i32,
+        has_sac: false,
+        sac_count: 0u32,
+        sac_is_x: false,
+        sac_valid: "",
+        has_sub_counter: false,
+        sub_counter_type: "",
+        sub_counter_num: 0i32,
+        has_add_counter: false,
+        add_counter_type: "",
+        add_counter_num: 0i32,
+        has_discard: false,
+        discard_num: 0u32,
+    }
+}
+
+priv fn parse_small_i32(s: str) -> i32 {
+    let tb: [u8] = s.trim()
+    let val: i32 = 0i32
+    let i: u64 = 0u64
+    while i < tb.len() {
+        let ch: u8 = tb[i]
+        if ch >= '0' && ch <= '9' {
+            val = val * 10i32 + (ch - '0').to_i32()
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    val
+}
+
+/// Parses a Forge Cost$ string like "1 B PayLife<2>", "PayLife<1> Sac<1/Creature.Other/another creature>",
+/// "SubCounter<1/P1P1>", "AddCounter<1/LOYALTY>", "T Sac<1/CARDNAME/this token>", "0".
+pub fn parse_cost_spec(raw: str) -> CostSpec {
+    let cs = CostSpec.zero()
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "0" {
+        return cs
+    }
+    let b: [u8] = trimmed
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    let angle_depth: u32 = 0u32
+    let start: u64 = 0u64
+    while i <= n {
+        let at_end = i == n
+        let ch: u8 = if at_end { ' ' } else { b[i] }
+        if !at_end && ch == '<' {
+            angle_depth += 1u32
+            i += 1u64
+            continue
+        }
+        if !at_end && ch == '>' {
+            if angle_depth > 0u32 { angle_depth -= 1u32 }
+            i += 1u64
+            continue
+        }
+        if (at_end || ch == ' ' || ch == '\t') && angle_depth == 0u32 {
+            if i > start {
+                let tok: str = trimmed[start..i].clone()
+                if tok == "T" {
+                    cs.requires_tap = true
+                } else if tok.starts_with("PayLife<") && tok.ends_with(">") {
+                    let inner: str = tok[8..(tok.len() - 1u64)].clone()
+                    cs.pay_life += parse_small_i32(inner)
+                } else if tok.starts_with("Sac<") && tok.ends_with(">") {
+                    let inner: str = tok[4..(tok.len() - 1u64)].clone()
+                    let parts = inner.split("/")
+                    cs.has_sac = true
+                    if parts.len() >= 1u64 {
+                        let p0 = parts[0].trim()
+                        if p0 == "X" {
+                            cs.sac_is_x = true
+                            cs.sac_count = 0u32
+                        } else {
+                            let cnt = parse_small_i32(p0)
+                            cs.sac_count = if cnt > 0i32 { cnt.to_u32() } else { 1u32 }
+                        }
+                    }
+                    if parts.len() >= 2u64 {
+                        cs.sac_valid = parts[1].trim()
+                    } else {
+                        cs.sac_valid = "Creature"
+                    }
+                } else if tok.starts_with("SubCounter<") && tok.ends_with(">") {
+                    let inner: str = tok[11..(tok.len() - 1u64)].clone()
+                    let parts = inner.split("/")
+                    cs.has_sub_counter = true
+                    if parts.len() >= 1u64 { cs.sub_counter_num = parse_small_i32(parts[0]) }
+                    if parts.len() >= 2u64 { cs.sub_counter_type = parts[1].trim() }
+                } else if tok.starts_with("AddCounter<") && tok.ends_with(">") {
+                    let inner: str = tok[11..(tok.len() - 1u64)].clone()
+                    let parts = inner.split("/")
+                    cs.has_add_counter = true
+                    if parts.len() >= 1u64 { cs.add_counter_num = parse_small_i32(parts[0]) }
+                    if parts.len() >= 2u64 { cs.add_counter_type = parts[1].trim() }
+                } else if tok.starts_with("Discard<") && tok.ends_with(">") {
+                    let inner: str = tok[8..(tok.len() - 1u64)].clone()
+                    let parts = inner.split("/")
+                    cs.has_discard = true
+                    if parts.len() >= 1u64 {
+                        let cnt = parse_small_i32(parts[0])
+                        cs.discard_num = if cnt > 0i32 { cnt.to_u32() } else { 1u32 }
+                    }
+                } else if !tok.contains("<") {
+                    parse_mana_shard(tok, mut cs.mana)
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    cs
+}
+
+pub struct CardRulesData {
+    pub name: str
+    pub raw_script: str
+    pub mana_cost: ManaCostInfo
+    pub card_type: CardTypeInfo
+    pub power: i32
+    pub toughness: i32
+    pub has_pt: bool
+    pub loyalty: i32
+    pub color_mask: u8
+    pub color_identity: u8
+    pub keywords_mask: u32
+    pub keywords: Vec<str>
+    pub triggers: Vec<str>
+    pub abilities: Vec<str>
+    pub statics: Vec<str>
+    pub replacements: Vec<str>
+    pub svars: Map<str, str>
+    pub oracle: str
+    pub enchant_spec: str
+    pub mobilize_val: str
+    pub fabricate_val: u32
+    pub equip_cost: str
+    pub etb_counter_type: str
+    pub etb_counter_num: i32
+    pub etb_counter_cond: str
+    pub etb_replacement: str
+    pub has_alt_face: bool
+    pub alt_name: str
+    pub alt_card_type: CardTypeInfo
+    pub alt_power: i32
+    pub alt_toughness: i32
+    pub alt_color_mask: u8
+    pub alt_keywords_mask: u32
+    pub alt_keywords: Vec<str>
+    pub alt_triggers: Vec<str>
+    pub alt_abilities: Vec<str>
+    pub alt_statics: Vec<str>
+    pub alt_replacements: Vec<str>
+    pub alt_svars: Map<str, str>
+    pub ai_remove_deck: bool
+    pub unsupported: bool
+    pub can_be_commander: bool
+    pub has_partner: bool
+}
+
+priv fn parse_pt_val(s: str) -> i32 {
+    let t = s.trim()
+    let tb: [u8] = t
+    if tb.len() == 0u64 { return 0i32 }
+    let neg: bool = false
+    let start: u64 = 0u64
+    if tb[0] == '-' {
+        neg = true
+        start = 1u64
+    } else if tb[0] == '+' {
+        start = 1u64
+    }
+    let val: i32 = 0i32
+    let any: bool = false
+    let i: u64 = start
+    while i < tb.len() {
+        let ch: u8 = tb[i]
+        if ch >= '0' && ch <= '9' {
+            val = val * 10i32 + (ch - '0').to_i32()
+            any = true
+        } else {
+            return 0i32
+        }
+        i += 1u64
+    }
+    if !any { return 0i32 }
+    if neg { -val } else { val }
+}
+
+priv fn parse_types_line(val: str) -> CardTypeInfo {
+    let ct = CardTypeInfo.empty()
+    let b: [u8] = val
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (b[i] == ' ' || b[i] == '\t') { i += 1u64 }
+        if i >= n { break }
+        let start: u64 = i
+        while i < n && b[i] != ' ' && b[i] != '\t' { i += 1u64 }
+        let tok: view str = val[start..i]
+        if tok == "Land" { ct.core_types |= TYPE_LAND }
+        else if tok == "Creature" { ct.core_types |= TYPE_CREATURE }
+        else if tok == "Instant" { ct.core_types |= TYPE_INSTANT }
+        else if tok == "Sorcery" { ct.core_types |= TYPE_SORCERY }
+        else if tok == "Artifact" { ct.core_types |= TYPE_ARTIFACT }
+        else if tok == "Enchantment" { ct.core_types |= TYPE_ENCHANTMENT }
+        else if tok == "Planeswalker" { ct.core_types |= TYPE_PLANESWALKER }
+        else if tok == "Battle" { ct.core_types |= TYPE_BATTLE }
+        else if tok == "Tribal" || tok == "Kindred" { ct.core_types |= TYPE_KINDRED }
+        else if tok == "Basic" { ct.supertypes |= SUPER_BASIC }
+        else if tok == "Legendary" { ct.supertypes |= SUPER_LEGENDARY }
+        else if tok == "Snow" { ct.supertypes |= SUPER_SNOW }
+        else if tok == "World" { ct.supertypes |= SUPER_WORLD }
+        else {
+            if tok == "Saga" { ct.is_saga = true }
+            ct.subtypes.push(tok.to_owned())
+        }
+    }
+    ct
+}
+
+priv fn scan_color_symbols_in_oracle(oracle: str) -> u8 {
+    // Scan {W}, {U}, {B}, {R}, {G}, {W/B}, {2/B}, {B/P}, etc. OUTSIDE (...) reminder text!
+    let b: [u8] = oracle
+    let n: u64 = b.len()
+    let mask: u8 = 0u8
+    let paren_depth: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = b[i]
+        if ch == '(' {
+            paren_depth += 1u32
+            i += 1u64
+        } else if ch == ')' {
+            if paren_depth > 0u32 { paren_depth -= 1u32 }
+            i += 1u64
+        } else if ch == '{' && paren_depth == 0u32 {
+            let j: u64 = i + 1u64
+            while j < n && b[j] != '}' && (j - i) <= 6u64 {
+                let s: u8 = b[j]
+                if s == 'W' { mask |= COLOR_WHITE }
+                else if s == 'U' { mask |= COLOR_BLUE }
+                else if s == 'B' { mask |= COLOR_BLACK }
+                else if s == 'R' { mask |= COLOR_RED }
+                else if s == 'G' { mask |= COLOR_GREEN }
+                j += 1u64
+            }
+            i = if j < n { j + 1u64 } else { n }
+        } else {
+            i += 1u64
+        }
+    }
+    mask
+}
+
+priv fn parse_colors_line(val: str) -> u8 {
+    let mask: u8 = 0u8
+    if ascii_contains_ignore_case(val, "white") { mask |= COLOR_WHITE }
+    if ascii_contains_ignore_case(val, "blue") { mask |= COLOR_BLUE }
+    if ascii_contains_ignore_case(val, "black") { mask |= COLOR_BLACK }
+    if ascii_contains_ignore_case(val, "red") { mask |= COLOR_RED }
+    if ascii_contains_ignore_case(val, "green") { mask |= COLOR_GREEN }
+    mask
+}
+
+priv fn basic_land_color_identity(ct: CardTypeInfo) -> u8 {
+    let mask: u8 = 0u8
+    for st in ct.subtypes {
+        if st == "Plains" { mask |= COLOR_WHITE }
+        else if st == "Island" { mask |= COLOR_BLUE }
+        else if st == "Swamp" { mask |= COLOR_BLACK }
+        else if st == "Mountain" { mask |= COLOR_RED }
+        else if st == "Forest" { mask |= COLOR_GREEN }
+    }
+    mask
+}
+
+pub fn keyword_bit_for(kw: str) -> u32 {
+    if kw == "First Strike" { return KW_FIRST_STRIKE }
+    if kw == "Double Strike" { return KW_DOUBLE_STRIKE }
+    if kw == "Flying" { return KW_FLYING }
+    if kw == "Deathtouch" { return KW_DEATHTOUCH }
+    if kw == "Defender" { return KW_DEFENDER }
+    if kw == "Shroud" { return KW_SHROUD }
+    if kw == "Hexproof" { return KW_HEXPROOF }
+    if kw == "Haste" { return KW_HASTE }
+    if kw == "Vigilance" { return KW_VIGILANCE }
+    if kw == "Lifelink" { return KW_LIFELINK }
+    if kw == "Trample" { return KW_TRAMPLE }
+    if kw == "Indestructible" { return KW_INDESTRUCTIBLE }
+    if kw == "Flash" { return KW_FLASH }
+    if kw == "Menace" { return KW_MENACE }
+    if kw == "Reach" { return KW_REACH }
+    if kw == "Protection from black" { return KW_PROT_BLACK }
+    if kw == "Changeling" { return KW_CHANGELING }
+    if kw == "Decayed" { return KW_DECAYED }
+    if kw == "Undying" { return KW_UNDYING }
+    if kw == "Persist" { return KW_PERSIST }
+    if kw == "Intimidate" { return KW_INTIMIDATE }
+    0u32
+}
+
+/// Parses a Forge card script (.txt) across main face and any ALTERNATE faces.
+pub fn parse_card_script(text: str) -> CardRulesData {
+    let name: str = ""
+    let mana_cost = ManaCostInfo.zero()
+    let card_type = CardTypeInfo.empty()
+    let power: i32 = 0i32
+    let toughness: i32 = 0i32
+    let has_pt: bool = false
+    let loyalty: i32 = 0i32
+    let color_mask: u8 = 0u8
+    let color_identity: u8 = 0u8
+    let keywords_mask: u32 = 0u32
+    let keywords: Vec<str> = []
+    let triggers: Vec<str> = []
+    let abilities: Vec<str> = []
+    let statics: Vec<str> = []
+    let replacements: Vec<str> = []
+    let svars: Map<str, str> = Map.new()
+    let oracle: str = ""
+    let enchant_spec: str = ""
+    let mobilize_val: str = ""
+    let fabricate_val: u32 = 0u32
+    let equip_cost: str = ""
+    let etb_counter_type: str = ""
+    let etb_counter_num: i32 = 0i32
+    let etb_counter_cond: str = ""
+    let etb_replacement: str = ""
+    let has_alt_face: bool = false
+    let alt_name: str = ""
+    let alt_card_type = CardTypeInfo.empty()
+    let alt_power: i32 = 0i32
+    let alt_toughness: i32 = 0i32
+    let alt_color_mask: u8 = 0u8
+    let alt_keywords_mask: u32 = 0u32
+    let alt_keywords: Vec<str> = []
+    let alt_triggers: Vec<str> = []
+    let alt_abilities: Vec<str> = []
+    let alt_statics: Vec<str> = []
+    let alt_replacements: Vec<str> = []
+    let alt_svars: Map<str, str> = Map.new()
+    let ai_remove_deck: bool = false
+    let unsupported: bool = false
+    let can_be_commander: bool = false
+    let has_partner: bool = false
+    let in_alternate: bool = false
+
+    let b: [u8] = text
+    let n: u64 = b.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let line_start: u64 = pos
+        while pos < n && b[pos] != '\n' { pos += 1u64 }
+        let line_end: u64 = pos
+        if pos < n && b[pos] == '\n' { pos += 1u64 }
+        if line_end > line_start && b[line_end - 1u64] == '\r' {
+            line_end -= 1u64
+        }
+        if line_end <= line_start { continue }
+        let line: view str = text[line_start..line_end]
+
+        if line == "ALTERNATE" {
+            in_alternate = true
+            has_alt_face = true
+            continue
+        }
+        // Find first ':'
+        let colon: u64 = line_end
+        let ci: u64 = line_start
+        while ci < line_end {
+            if b[ci] == ':' {
+                colon = ci
+                break
+            }
+            ci += 1u64
+        }
+        if colon >= line_end { continue }
+        let key: view str = text[line_start..colon]
+        let val: view str = text[(colon + 1u64)..line_end]
+
+        if key == "Name" {
+            if !in_alternate && name.is_empty() {
+                name = val.to_owned()
+            } else if in_alternate && alt_name.is_empty() {
+                alt_name = val.to_owned()
+            }
+        } else if key == "ManaCost" {
+            let mc = parse_mana_cost(val)
+            color_identity |= mc.color_mask
+            if !in_alternate {
+                mana_cost = mc
+                color_mask |= mc.color_mask
+            } else {
+                alt_color_mask |= mc.color_mask
+            }
+        } else if key == "Colors" {
+            let cm = parse_colors_line(val)
+            color_identity |= cm
+            if !in_alternate {
+                color_mask |= cm
+            } else {
+                alt_color_mask |= cm
+            }
+        } else if key == "Types" {
+            let ct = parse_types_line(val)
+            color_identity |= basic_land_color_identity(ct)
+            if !in_alternate {
+                card_type = move ct
+            } else {
+                alt_card_type = move ct
+            }
+        } else if key == "Loyalty" {
+            if !in_alternate {
+                loyalty = parse_pt_val(val)
+            }
+        } else if key == "PT" {
+            let slash: u64 = line_end
+            let si: u64 = colon + 1u64
+            while si < line_end {
+                if b[si] == '/' { slash = si; break }
+                si += 1u64
+            }
+            if slash < line_end {
+                let p_str: view str = text[(colon + 1u64)..slash]
+                let t_str: view str = text[(slash + 1u64)..line_end]
+                if !in_alternate {
+                    power = parse_pt_val(p_str)
+                    toughness = parse_pt_val(t_str)
+                    has_pt = true
+                } else {
+                    alt_power = parse_pt_val(p_str)
+                    alt_toughness = parse_pt_val(t_str)
+                }
+            }
+        } else if key == "K" {
+            let kw_owned = val.to_owned()
+            if !in_alternate {
+                keywords_mask |= keyword_bit_for(kw_owned)
+                if kw_owned == "Changeling" {
+                    card_type.all_creature_types = true
+                }
+                if kw_owned.starts_with("Partner") {
+                    has_partner = true
+                }
+                if kw_owned.starts_with("Enchant:") {
+                    let rest: str = kw_owned[8..].clone()
+                    let parts = rest.split(":")
+                    if parts.len() >= 1u64 {
+                        enchant_spec = parts[0].trim()
+                    }
+                } else if kw_owned.starts_with("Mobilize:") {
+                    mobilize_val = kw_owned[9..].trim()
+                } else if kw_owned.starts_with("Fabricate:") {
+                    let fv = parse_small_i32(kw_owned[10..].clone())
+                    if fv > 0i32 { fabricate_val = fv.to_u32() }
+                } else if kw_owned.starts_with("Equip:") {
+                    equip_cost = kw_owned[6..].trim()
+                } else if kw_owned.starts_with("etbCounter:") {
+                    let parts = kw_owned.split(":")
+                    if parts.len() >= 3u64 {
+                        etb_counter_type = parts[1].trim()
+                        etb_counter_num = parse_small_i32(parts[2])
+                        if parts.len() >= 4u64 {
+                            etb_counter_cond = parts[3].trim()
+                        }
+                    }
+                } else if kw_owned.starts_with("ETBReplacement:") {
+                    etb_replacement = kw_owned.clone()
+                }
+                keywords.push(move kw_owned)
+            } else {
+                alt_keywords_mask |= keyword_bit_for(kw_owned)
+                alt_keywords.push(move kw_owned)
+            }
+        } else if key == "T" {
+            if !in_alternate {
+                triggers.push(val.to_owned())
+            } else {
+                alt_triggers.push(val.to_owned())
+            }
+        } else if key == "A" {
+            if !in_alternate {
+                abilities.push(val.to_owned())
+            } else {
+                alt_abilities.push(val.to_owned())
+            }
+        } else if key == "S" {
+            if !in_alternate {
+                statics.push(val.to_owned())
+            } else {
+                alt_statics.push(val.to_owned())
+            }
+        } else if key == "R" {
+            if !in_alternate {
+                replacements.push(val.to_owned())
+            } else {
+                alt_replacements.push(val.to_owned())
+            }
+        } else if key == "SVar" {
+            // SVar:Key:Value
+            let c2: u64 = line_end
+            let s2: u64 = colon + 1u64
+            while s2 < line_end {
+                if b[s2] == ':' { c2 = s2; break }
+                s2 += 1u64
+            }
+            if c2 < line_end {
+                let sk: view str = text[(colon + 1u64)..c2]
+                let sv: view str = text[(c2 + 1u64)..line_end]
+                if !in_alternate {
+                    svars.insert(sk.to_owned(), sv.to_owned())
+                } else {
+                    alt_svars.insert(sk.to_owned(), sv.to_owned())
+                }
+            }
+        } else if key == "Oracle" {
+            color_identity |= scan_color_symbols_in_oracle(val)
+            if val.contains("can be your commander") {
+                can_be_commander = true
+            }
+            if !in_alternate {
+                oracle = val.to_owned()
+            }
+        } else if key == "AI" {
+            if val.starts_with("RemoveDeck:All") {
+                ai_remove_deck = true
+            }
+        } else if key == "Text" {
+            if val.contains("unsupported") || val.contains("Unimplemented") {
+                unsupported = true
+            }
+        }
+    }
+
+    if card_type.is_legendary() && card_type.is_creature() {
+        can_be_commander = true
+    }
+
+    CardRulesData {
+        name: move name,
+        raw_script: text.clone(),
+        mana_cost,
+        card_type: move card_type,
+        power,
+        toughness,
+        has_pt,
+        loyalty,
+        color_mask,
+        color_identity,
+        keywords_mask,
+        keywords: move keywords,
+        triggers: move triggers,
+        abilities: move abilities,
+        statics: move statics,
+        replacements: move replacements,
+        svars: move svars,
+        oracle: move oracle,
+        enchant_spec: move enchant_spec,
+        mobilize_val: move mobilize_val,
+        fabricate_val,
+        equip_cost: move equip_cost,
+        etb_counter_type: move etb_counter_type,
+        etb_counter_num,
+        etb_counter_cond: move etb_counter_cond,
+        etb_replacement: move etb_replacement,
+        has_alt_face,
+        alt_name: move alt_name,
+        alt_card_type: move alt_card_type,
+        alt_power,
+        alt_toughness,
+        alt_color_mask,
+        alt_keywords_mask,
+        alt_keywords: move alt_keywords,
+        alt_triggers: move alt_triggers,
+        alt_abilities: move alt_abilities,
+        alt_statics: move alt_statics,
+        alt_replacements: move alt_replacements,
+        alt_svars: move alt_svars,
+        ai_remove_deck,
+        unsupported,
+        can_be_commander,
+        has_partner,
+    }
+}
+
+priv fn fold_latin1_utf8(b1: u8) -> u8 {
+    // Second byte of UTF-8 0xC3 0x80..0xBF (Latin-1 Supplement U+00C0..U+00FF)
+    if (b1 >= 0x80u8 && b1 <= 0x85u8) || (b1 >= 0xA0u8 && b1 <= 0xA5u8) { return 'a' }
+    if b1 == 0x87u8 || b1 == 0xA7u8 { return 'c' }
+    if (b1 >= 0x88u8 && b1 <= 0x8Bu8) || (b1 >= 0xA8u8 && b1 <= 0xABu8) { return 'e' }
+    if (b1 >= 0x8Cu8 && b1 <= 0x8Fu8) || (b1 >= 0xACu8 && b1 <= 0xAFu8) { return 'i' }
+    if b1 == 0x91u8 || b1 == 0xB1u8 { return 'n' }
+    if (b1 >= 0x92u8 && b1 <= 0x96u8) || b1 == 0x98u8 || (b1 >= 0xB2u8 && b1 <= 0xB6u8) || b1 == 0xB8u8 { return 'o' }
+    if (b1 >= 0x99u8 && b1 <= 0x9Cu8) || (b1 >= 0xB9u8 && b1 <= 0xBCu8) { return 'u' }
+    if b1 == 0x9Du8 || b1 == 0xBDu8 || b1 == 0xBFu8 { return 'y' }
+    0u8
+}
+
+/// Converts a card name like "Caesar, Legion's Emperor", "Barad-dûr", or "Summon: G.F. Cerberus"
+/// to Forge cardsfolder path ("c/caesar_legions_emperor.txt", "b/barad_dur.txt", "s/summon_g_f_cerberus.txt").
+pub fn card_name_to_zip_path(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len() + 8u64)
+    let b: [u8] = name
+    let n: u64 = b.len()
+    let first: u8 = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = b[i]
+        if ch >= 'A' && ch <= 'Z' { first = ch + 32u8; break }
+        if ch >= 'a' && ch <= 'z' { first = ch; break }
+        if ch >= '0' && ch <= '9' { first = ch; break }
+        if ch == 0xC3u8 && i + 1u64 < n {
+            let f = fold_latin1_utf8(b[i + 1u64])
+            if f != 0u8 { first = f; break }
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    if first != 0u8 {
+        out.push_byte(first)
+        out.push_byte('/')
+    }
+    let prev_us: bool = true
+    let k: u64 = 0u64
+    while k < n {
+        let ch: u8 = b[k]
+        if ch >= 'A' && ch <= 'Z' {
+            out.push_byte(ch + 32u8)
+            prev_us = false
+        } else if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+            out.push_byte(ch)
+            prev_us = false
+        } else if ch == 0xC3u8 && k + 1u64 < n {
+            let b1 = b[k + 1u64]
+            if b1 == 0x86u8 || b1 == 0xA6u8 {
+                out.push_byte('a'); out.push_byte('e')
+                prev_us = false
+            } else {
+                let f = fold_latin1_utf8(b1)
+                if f != 0u8 {
+                    out.push_byte(f)
+                    prev_us = false
+                }
+            }
+            k += 2u64
+            continue
+        } else if ch == ' ' || ch == '-' || ch == '/' || ch == '.' {
+            if !prev_us && k + 1u64 < n {
+                out.push_byte('_')
+                prev_us = true
+            }
+        }
+        k += 1u64
+    }
+    out.push_str(".txt")
+    out.to_str() ?? ""
+}
+
+pub struct CardDb {
+    pub forge_dir: str
+    pub archive: ZipArchive
+    pub path_index: Map<str, u64>
+    pub cache: Map<str, CardRulesData>
+    pub name_to_path: Map<str, str>
+    pub token_cache: Map<str, CardRulesData>
+    pub scratch: std.compress.deflate.InflateScratch
+    pub buf: Vec<u8>
+    pub loaded_all: bool
+}
+
+pub fn CardDb.open(forge_dir: str) -> CardDb needs { std.sys.Fs } fails { std.sys.IoError, ZipError } {
+    let zip_path = std.path.join(forge_dir, "res/cardsfolder/cardsfolder.zip")
+    let raw_bytes = std.sys.Fs.read(zip_path)?
+    let archive = ZipArchive.open_bytes(move raw_bytes)?
+    let path_index: Map<str, u64> = Map.new()
+    let i: u64 = 0u64
+    while i < archive.entries.len() {
+        let nm = archive.entries[i].name.clone()
+        path_index.insert(move nm, i)
+        i += 1u64
+    }
+    CardDb {
+        forge_dir: forge_dir.clone(),
+        archive: move archive,
+        path_index: move path_index,
+        cache: Map.new(),
+        name_to_path: Map.new(),
+        token_cache: Map.new(),
+        scratch: std.compress.deflate.InflateScratch.new(),
+        buf: Vec.with_capacity<u8>(4096u64),
+        loaded_all: false,
+    }
+}
+
+/// Loads all 34,495 card scripts from cardsfolder.zip (used for full-DB load benchmarks and split/MDFC name fallback).
+pub fn CardDb.load_all(mut db: CardDb) -> u64 fails { ZipError } {
+    if db.loaded_all { return db.cache.len() }
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < db.archive.entries.len() {
+        let ename = db.archive.entries[i].name.clone()
+        if ename.ends_with(".txt") {
+            let _ = db.archive.read_entry_into(i, mut db.scratch, mut db.buf)?
+            let txt = std.text.from_utf8_lossy(db.buf.view_of())
+            if !txt.is_empty() {
+                let rules = parse_card_script(txt)
+                if !rules.name.is_empty() {
+                    let cname = rules.name.clone()
+                    db.name_to_path.insert(cname.clone(), ename)
+                    db.cache.insert(move cname, move rules)
+                    count += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    db.loaded_all = true
+    count
+}
+
+/// Fast on-demand lookup by exact card name (O(1) direct ZIP index hit, falling back to full scan if needed).
+pub fn CardDb.get_card(mut db: CardDb, name: str) -> Option<CardRulesData> fails { ZipError } {
+    if db.cache.get_view(name) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    let zp = card_name_to_zip_path(name)
+    if db.path_index.get_view(zp) is .Some(idx_v) {
+        let idx: u64 = idx_v.to_owned()
+        let _ = db.archive.read_entry_into(idx, mut db.scratch, mut db.buf)?
+        let txt = std.text.from_utf8_lossy(db.buf.view_of())
+        if !txt.is_empty() {
+            let rules = parse_card_script(txt)
+            if rules.name == name || ascii_eq_ignore_case(rules.name, name) {
+                let key = name.clone()
+                db.cache.insert(move key, rules.clone())
+                return .Some(move rules)
+            }
+        }
+    }
+    // Fallback: prefix scan for MDFCs / double-faced / split cards where filename includes back face
+    // e.g. "agadeems_awakening_agadeem_the_undercrypt.txt"
+    let base_prefix = zp[0..(zp.len() - 4u64)].clone()
+    let prefix_us = "${base_prefix}_"
+    let i: u64 = 0u64
+    while i < db.archive.entries.len() {
+        let en = db.archive.entries[i].name
+        if en.starts_with(prefix_us) && en.ends_with(".txt") {
+            let _ = db.archive.read_entry_into(i, mut db.scratch, mut db.buf)?
+            let txt = std.text.from_utf8_lossy(db.buf.view_of())
+            if !txt.is_empty() {
+                let rules = parse_card_script(txt)
+                if rules.name == name || ascii_eq_ignore_case(rules.name, name) {
+                    let key = name.clone()
+                    db.cache.insert(move key, rules.clone())
+                    return .Some(move rules)
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Loads a Forge token script from res/tokenscripts/<script>.txt.
+pub fn CardDb.get_token(mut db: CardDb, token_script: str) -> Option<CardRulesData> needs { std.sys.Fs } {
+    if db.token_cache.get_view(token_script) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    let rel = "res/tokenscripts/${token_script}.txt"
+    let path = std.path.join(db.forge_dir, rel)
+    let txt = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let rules = parse_card_script(txt)
+    db.token_cache.insert(token_script.clone(), rules.clone())
+    .Some(move rules)
+}
+
+/// Preloads all token scripts referenced by `TokenScript$`, `K:Mobilize:`, `K:Fabricate:` in the given cards.
+pub fn CardDb.preload_tokens(mut db: CardDb, cards: Vec<CardRulesData>) -> Map<str, CardRulesData> needs { std.sys.Fs } {
+    let out: Map<str, CardRulesData> = Map.new()
+    for c in cards {
+        if !c.mobilize_val.is_empty() && !out.contains("r_1_1_warrior") {
+            if db.get_token("r_1_1_warrior") is .Some(tr) {
+                out.insert("r_1_1_warrior", move tr)
+            }
+        }
+        if c.fabricate_val > 0u32 && !out.contains("c_1_1_a_servo") {
+            if db.get_token("c_1_1_a_servo") is .Some(tr) {
+                out.insert("c_1_1_a_servo", move tr)
+            }
+        }
+        if c.raw_script.contains("K:Living Weapon") && !out.contains("b_0_0_phyrexian_germ") {
+            if db.get_token("b_0_0_phyrexian_germ") is .Some(tr) {
+                out.insert("b_0_0_phyrexian_germ", move tr)
+            }
+        }
+        if c.raw_script.contains("K:For Mirrodin") && !out.contains("r_2_2_rebel") {
+            if db.get_token("r_2_2_rebel") is .Some(tr) {
+                out.insert("r_2_2_rebel", move tr)
+            }
+        }
+        if c.raw_script.contains("Amass") && !out.contains("b_0_0_orc_army") {
+            if db.get_token("b_0_0_orc_army") is .Some(tr) {
+                out.insert("b_0_0_orc_army", move tr)
+            }
+        }
+        let lines = c.raw_script.lines()
+        for line in lines {
+            if line.contains("TokenScript$") {
+                let parts = line.split("|")
+                for p in parts {
+                    let t = p.trim()
+                    if t.starts_with("TokenScript$") {
+                        let ts_name: str = t[12..].trim()
+                        if !ts_name.is_empty() && !out.contains(ts_name) {
+                            if db.get_token(ts_name) is .Some(tr) {
+                                out.insert(move ts_name, move tr)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    move out
+}
+
+test "parse mana cost and color set matches Forge" {
+    assert color_mask_to_str(COLOR_RED | COLOR_WHITE | COLOR_BLACK) == "RWB"
+    assert color_mask_to_str(31u8) == "WUBRG"
+    assert color_mask_to_str(0u8) == "C"
+    let mc = parse_mana_cost("1 R W B")
+    assert mc.cmc == 4u32
+    assert mc.pip_w == 1u32 && mc.pip_b == 1u32 && mc.pip_r == 1u32
+    assert color_mask_to_str(mc.color_mask) == "RWB"
+    let hyb = parse_mana_cost("WB WB")
+    assert hyb.cmc == 2u32 && hyb.hybrid_wb == 2u32
+    assert card_name_to_zip_path("Caesar, Legion's Emperor") == "c/caesar_legions_emperor.txt"
+    assert card_name_to_zip_path("Alesha, Who Smiles at Death") == "a/alesha_who_smiles_at_death.txt"
+}

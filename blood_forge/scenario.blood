@@ -1,0 +1,589 @@
+namespace blood_forge
+
+// =============================================================================
+// Deterministic Full-Rules Mechanic & Combo Scenario Runner
+// Exact mirror of MtgForgeHarness.runScenarios() & GameState loader
+// =============================================================================
+
+pub struct ScenarioAssertions {
+    pub has_min_sacrifices: bool
+    pub min_sacrifices: u32
+    pub has_max_sacrifices: bool
+    pub max_sacrifices: u32
+    pub has_min_reanimations: bool
+    pub min_reanimations: u32
+    pub has_max_reanimations: bool
+    pub max_reanimations: u32
+    pub reanimated_cards: Vec<str>
+    pub not_reanimated_cards: Vec<str>
+    pub has_min_gy_to_hand: bool
+    pub min_gy_to_hand: u32
+    pub min_triggers_keys: Vec<str>
+    pub min_triggers_vals: Vec<u32>
+    pub has_min_opp_life_lost: bool
+    pub min_opp_life_lost: i32
+    pub has_max_opp_life: bool
+    pub max_opp_life: i32
+    pub has_min_player_life: bool
+    pub min_player_life: i32
+    pub cards_on_battlefield: Vec<str>
+    pub cards_in_graveyard: Vec<str>
+    pub cards_not_on_battlefield: Vec<str>
+    pub has_player_won: bool
+    pub player_won: bool
+}
+
+pub fn ScenarioAssertions.empty() -> ScenarioAssertions {
+    ScenarioAssertions {
+        has_min_sacrifices: false, min_sacrifices: 0u32,
+        has_max_sacrifices: false, max_sacrifices: 0u32,
+        has_min_reanimations: false, min_reanimations: 0u32,
+        has_max_reanimations: false, max_reanimations: 0u32,
+        reanimated_cards: [],
+        not_reanimated_cards: [],
+        has_min_gy_to_hand: false, min_gy_to_hand: 0u32,
+        min_triggers_keys: [],
+        min_triggers_vals: [],
+        has_min_opp_life_lost: false, min_opp_life_lost: 0i32,
+        has_max_opp_life: false, max_opp_life: 0i32,
+        has_min_player_life: false, min_player_life: 0i32,
+        cards_on_battlefield: [],
+        cards_in_graveyard: [],
+        cards_not_on_battlefield: [],
+        has_player_won: false, player_won: false,
+    }
+}
+
+pub struct ScenarioSpec {
+    pub name: str
+    pub description: str
+    pub format: str
+    pub turns_to_run: u32
+    pub seed: i64
+    pub after_actions: str
+    pub smart_ai: bool
+    pub state_lines: Vec<str>
+    pub actions: Vec<ScriptAction>
+    pub assertions: ScenarioAssertions
+}
+
+pub struct ScenarioSuite {
+    pub name: str
+    pub scenarios: Vec<ScenarioSpec>
+}
+
+pub struct ScenarioResult {
+    pub name: str
+    pub description: str
+    pub passed: bool
+    pub duration_ms: u64
+    pub failures: Vec<str>
+    pub p0_initial_life: i32
+    pub p0_final_life: i32
+    pub p1_initial_life: i32
+    pub p1_final_life: i32
+    pub opponent_life_lost: i32
+    pub p0_won: bool
+    pub p0_battlefield: Vec<str>
+    pub p0_graveyard: Vec<str>
+    pub p0_hand: Vec<str>
+    pub p1_battlefield: Vec<str>
+    pub p1_graveyard: Vec<str>
+    pub p0_telemetry: PlayerTelemetry
+    pub p1_telemetry: PlayerTelemetry
+    pub event_trace: Vec<str>
+    pub trait_verify_checks: u64
+    pub trait_verify_mismatches: u64
+    pub memo_verify_checks: u64
+    pub memo_verify_mismatches: u64
+}
+
+pub struct SuiteResult {
+    pub suite_name: str
+    pub total: u64
+    pub passed: u64
+    pub failed: u64
+    pub results: Vec<ScenarioResult>
+}
+
+priv fn parse_str_array(mut cur: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    while cur.next_elem()? is .Some(elem) {
+        out.push(elem.as_str()?)
+    }
+    move out
+}
+
+pub fn parse_scenario_suite_json(text: str) -> ScenarioSuite fails { std.json.Bad } {
+    let root = std.json.Cursor.new(text)
+    let suite_name = root.str_or("name", "Scenario Suite")?
+    let scenarios: Vec<ScenarioSpec> = []
+    let sc_arr = root.field("scenarios")?
+    while sc_arr.next_elem()? is .Some(sc) {
+        let name = sc.str_or("name", "unnamed")?
+        let description = sc.str_or("description", "")?
+        let format = sc.str_or("format", "Constructed")?
+        let turns_to_run = sc.u64_or("turns_to_run", 1u64)?.to_u32()
+        let seed = sc.i64_or("seed", 12345i64)?
+        let after_actions = sc.str_or("after_actions", "ai")?
+        let smart_ai = sc.bool_or("smart_ai", false)?
+
+        let state_lines: Vec<str> = if sc.opt_field("state")? is .Some(st_c) {
+            parse_str_array(mut st_c)?
+        } else {
+            []
+        }
+
+        let actions: Vec<ScriptAction> = []
+        if sc.opt_field("actions")? is .Some(act_arr) {
+            while act_arr.next_elem()? is .Some(ac) {
+                let atype = ac.str_or("type", "activate")?
+                let card = ac.str_or("card", "")?
+                let ab_c = ac.str_or("ability_contains", "")?
+                let sac = ac.str_or("sacrifice", "")?
+                let tgt = ac.str_or("target", "")?
+                let allow_ne = ac.bool_or("allow_nonempty_stack", false)?
+                actions.push(ScriptAction {
+                    action_type: move atype,
+                    card: move card,
+                    ability_contains: move ab_c,
+                    sacrifice: move sac,
+                    target: move tgt,
+                    allow_nonempty_stack: allow_ne,
+                })
+            }
+        }
+
+        let asrt = ScenarioAssertions.empty()
+        if sc.opt_field("assertions")? is .Some(a_c) {
+            if a_c.opt_u64("min_sacrifices")? is .Some(v) { asrt.has_min_sacrifices = true; asrt.min_sacrifices = v.to_u32() }
+            if a_c.opt_u64("max_sacrifices")? is .Some(v) { asrt.has_max_sacrifices = true; asrt.max_sacrifices = v.to_u32() }
+            if a_c.opt_u64("min_reanimations")? is .Some(v) { asrt.has_min_reanimations = true; asrt.min_reanimations = v.to_u32() }
+            if a_c.opt_u64("max_reanimations")? is .Some(v) { asrt.has_max_reanimations = true; asrt.max_reanimations = v.to_u32() }
+            if a_c.opt_field("reanimated_cards")? is .Some(rc) { asrt.reanimated_cards = parse_str_array(mut rc)? }
+            if a_c.opt_field("not_reanimated_cards")? is .Some(nrc) { asrt.not_reanimated_cards = parse_str_array(mut nrc)? }
+            if a_c.opt_u64("min_graveyard_to_hand")? is .Some(v) { asrt.has_min_gy_to_hand = true; asrt.min_gy_to_hand = v.to_u32() }
+            if a_c.opt_field("min_triggers_from")? is .Some(tm) {
+                while tm.next_field()? is .Some(f) {
+                    let fk = f.key_str()?
+                    let fv = f.value.as_u64()?.to_u32()
+                    asrt.min_triggers_keys.push(move fk)
+                    asrt.min_triggers_vals.push(fv)
+                }
+            }
+            if a_c.opt_i64("min_opponent_life_lost")? is .Some(v) { asrt.has_min_opp_life_lost = true; asrt.min_opp_life_lost = v.to_i32() }
+            if a_c.opt_i64("max_opponent_life")? is .Some(v) { asrt.has_max_opp_life = true; asrt.max_opp_life = v.to_i32() }
+            if a_c.opt_i64("min_player_life")? is .Some(v) { asrt.has_min_player_life = true; asrt.min_player_life = v.to_i32() }
+            if a_c.opt_field("cards_on_battlefield")? is .Some(cb) { asrt.cards_on_battlefield = parse_str_array(mut cb)? }
+            if a_c.opt_field("cards_in_graveyard")? is .Some(cg) { asrt.cards_in_graveyard = parse_str_array(mut cg)? }
+            if a_c.opt_field("cards_not_on_battlefield")? is .Some(cnb) { asrt.cards_not_on_battlefield = parse_str_array(mut cnb)? }
+            if a_c.opt_bool("player_won")? is .Some(v) { asrt.has_player_won = true; asrt.player_won = v }
+        }
+
+        scenarios.push(ScenarioSpec {
+            name: move name,
+            description: move description,
+            format: move format,
+            turns_to_run,
+            seed,
+            after_actions: move after_actions,
+            smart_ai,
+            state_lines: move state_lines,
+            actions: move actions,
+            assertions: move asrt,
+        })
+    }
+
+    ScenarioSuite { name: move suite_name, scenarios: move scenarios }
+}
+
+priv fn add_cards_from_semicolon_list(
+    mut g: Game,
+    mut db: CardDb,
+    owner: u32,
+    zone: ZoneKind,
+    list_str: str,
+    remove_sick: bool,
+    mut loaded_rules: Vec<CardRulesData>,
+) fails { ZipError } {
+    let trimmed = list_str.trim()
+    if trimmed.is_empty() { return }
+    let parts = trimmed.split(";")
+    for raw in parts {
+        let entry = raw.trim()
+        if entry.is_empty() { continue }
+        // Support Forge GameState modifiers: "Triskelion|Counters:P1P1=3", "Elspeth, Storm Slayer|Counters:LOYALTY=5", "Glorious Anthem|PhasedOut:p0"
+        let mods = entry.split("|")
+        let cname = mods[0].trim()
+        if cname.is_empty() { continue }
+        if db.get_card(cname)? is .Some(rules) {
+            loaded_rules.push(rules.clone())
+            let sick = if (zone is .Battlefield) && rules.card_type.is_creature() && !remove_sick {
+                (rules.keywords_mask & KW_HASTE) == 0u32
+            } else {
+                false
+            }
+            let cid = g.add_card(move rules, owner, zone, false, false, sick)
+            if g.find_card_idx(cid) is .Some(cidx) {
+                let mi: u64 = 1u64
+                while mi < mods.len() {
+                    let m = mods[mi].trim()
+                    if m.starts_with("Counters:") {
+                        let cspec: str = m[9..].clone()
+                        let cparts = cspec.split(",")
+                        for cp in cparts {
+                            let kv = cp.split("=")
+                            if kv.len() >= 2u64 {
+                                let ck = kv[0].trim()
+                                let cv = parse_i32_signed(kv[1])
+                                if ck == "P1P1" { g.cards[cidx].p1p1_counters = cv }
+                                else if ck == "M1M1" { g.cards[cidx].m1m1_counters = cv }
+                                else if ck == "LOYALTY" { g.cards[cidx].loyalty_counters = cv }
+                            }
+                        }
+                    } else if m.starts_with("PhasedOut:") {
+                        let who: str = m[10..].trim()
+                        g.cards[cidx].phased_out = true
+                        g.cards[cidx].phased_out_by = if who == "p1" { 1i32 } else { 0i32 }
+                    } else if m == "Tapped" {
+                        g.cards[cidx].tapped = true
+                    }
+                    mi += 1u64
+                }
+            }
+        }
+    }
+}
+
+pub fn run_single_scenario_opts(
+    mut db: CardDb,
+    sc: ScenarioSpec,
+    verify_traits: bool,
+    verify_memo: bool,
+    use_fast_index: bool,
+) -> ScenarioResult needs { std.sys.Fs } fails { ZipError } {
+    let t0_ns = std.perf.now_ns()
+    let is_cmd = ascii_eq_ignore_case(sc.format, "Commander")
+    let g = Game.new(["p0", "p1"], is_cmd, sc.seed, FastHooks.conservative(), 1000u32, sc.turns_to_run, true)
+    g.use_fast_index = use_fast_index
+    g.trait_index.verify = verify_traits
+    g.combat_memo.verify = verify_memo
+    // Start tracking ONLY after GameState applies (matching MtgForgeHarness line 925!)
+    g.tracking_active = false
+
+    let remove_sick: bool = false
+    for line in sc.state_lines {
+        if line.starts_with("removesummoningsickness=") {
+            let v: str = line[24..].clone()
+            remove_sick = ascii_eq_ignore_case(v.trim(), "true")
+        }
+    }
+
+    let loaded_rules: Vec<CardRulesData> = []
+    for line in sc.state_lines {
+        let trimmed = line.trim()
+        let lb: [u8] = trimmed
+        let eq: u64 = lb.len()
+        let i: u64 = 0u64
+        while i < lb.len() {
+            if lb[i] == '=' { eq = i; break }
+            i += 1u64
+        }
+        if eq >= lb.len() { continue }
+        let k: str = trimmed[0..eq].clone()
+        let v: str = trimmed[(eq + 1u64)..].clone()
+
+        if k == "turn" {
+            let tn = std.num.parse_u64(v.trim()) ?? 1u64
+            g.turn_number = tn.to_u32()
+        } else if k == "activeplayer" {
+            if v.trim() == "p1" { g.active_player = 1u32 } else { g.active_player = 0u32 }
+        } else if k == "activephase" {
+            g.phase = parse_phase_name(v.trim())
+        } else if k == "p0life" {
+            let lv = std.num.parse_i64(v.trim()) ?? 20i64
+            g.players[0].life = lv.to_i32()
+        } else if k == "p1life" {
+            let lv = std.num.parse_i64(v.trim()) ?? 20i64
+            g.players[1].life = lv.to_i32()
+        } else if k == "p0battlefield" {
+            add_cards_from_semicolon_list(mut g, mut db, 0u32, .Battlefield, v, remove_sick, mut loaded_rules)?
+        } else if k == "p0graveyard" {
+            add_cards_from_semicolon_list(mut g, mut db, 0u32, .Graveyard, v, remove_sick, mut loaded_rules)?
+        } else if k == "p0hand" {
+            add_cards_from_semicolon_list(mut g, mut db, 0u32, .Hand, v, remove_sick, mut loaded_rules)?
+        } else if k == "p0library" {
+            add_cards_from_semicolon_list(mut g, mut db, 0u32, .Library, v, remove_sick, mut loaded_rules)?
+        } else if k == "p1battlefield" {
+            add_cards_from_semicolon_list(mut g, mut db, 1u32, .Battlefield, v, remove_sick, mut loaded_rules)?
+        } else if k == "p1graveyard" {
+            add_cards_from_semicolon_list(mut g, mut db, 1u32, .Graveyard, v, remove_sick, mut loaded_rules)?
+        } else if k == "p1hand" {
+            add_cards_from_semicolon_list(mut g, mut db, 1u32, .Hand, v, remove_sick, mut loaded_rules)?
+        } else if k == "p1library" {
+            add_cards_from_semicolon_list(mut g, mut db, 1u32, .Library, v, remove_sick, mut loaded_rules)?
+        }
+    }
+
+    // Apply ForgeFastHooks prescan guards & preload referenced token scripts
+    let tokens = db.preload_tokens(loaded_rules)
+    g.fast_hooks = FastHooks.configure_for_cards(loaded_rules)
+    g.smart_ai_seats[0] = sc.smart_ai
+    g.touch_traits()
+    g.recompute_continuous_layers()
+
+    let p0_init_life = g.players[0].life
+    let p1_init_life = g.players[1].life
+
+    // Configure scripted actions if present
+    let has_script = !sc.actions.is_empty()
+    g.script = ScriptControllerState {
+        actions: sc.actions.clone(),
+        cursor: 0u64,
+        after_actions: sc.after_actions.clone(),
+        active: true,
+        pending_sacrifice: "",
+        pending_target: "",
+        errors: [],
+    }
+    g.tracking_active = true
+
+    run_game_loop(mut g, tokens)
+
+    let dt_ms: u64 = (std.perf.now_ns() - t0_ns) / 1_000_000u64
+    let p0_final = g.players[0].life
+    let p1_final = g.players[1].life
+    let opp_lost = p1_init_life - p1_final
+    let p0_won = !g.is_draw && g.winner_idx == 0i32
+
+    let p0_bf = g.zone_card_names(0u32, .Battlefield)
+    let p0_gy = g.zone_card_names(0u32, .Graveyard)
+    let p0_hand = g.zone_card_names(0u32, .Hand)
+    let p1_bf = g.zone_card_names(1u32, .Battlefield)
+    let p1_gy = g.zone_card_names(1u32, .Graveyard)
+
+    // Evaluate assertions
+    let failures: Vec<str> = []
+    if has_script && g.script.cursor < g.script.actions.len() && !p0_won {
+        let rem = g.script.actions.len() - g.script.cursor
+        failures.push("Unexecuted scripted actions remaining ($rem)")
+    }
+    for err in g.script.errors { failures.push(err.clone()) }
+
+    let pt0 = g.players[0].telemetry
+    let asrt = sc.assertions
+    if asrt.has_min_sacrifices && pt0.cards_sacrificed < asrt.min_sacrifices {
+        failures.push("Expected at least ${asrt.min_sacrifices} sacrifices by p0, got ${pt0.cards_sacrificed}")
+    }
+    if asrt.has_max_sacrifices && pt0.cards_sacrificed > asrt.max_sacrifices {
+        failures.push("Expected at most ${asrt.max_sacrifices} sacrifices by p0, got ${pt0.cards_sacrificed}")
+    }
+    if asrt.has_min_reanimations && pt0.reanimations < asrt.min_reanimations {
+        failures.push("Expected at least ${asrt.min_reanimations} reanimations by p0, got ${pt0.reanimations}")
+    }
+    if asrt.has_max_reanimations && pt0.reanimations > asrt.max_reanimations {
+        failures.push("Expected at most ${asrt.max_reanimations} reanimations by p0, got ${pt0.reanimations}")
+    }
+    for rc in asrt.reanimated_cards {
+        if !pt0.reanimated_cards.contains(rc) {
+            failures.push("Expected card '$rc' to be reanimated (GY->BF)")
+        }
+    }
+    for nrc in asrt.not_reanimated_cards {
+        if pt0.reanimated_cards.contains(nrc) {
+            failures.push("Expected card '$nrc' NOT to be reanimated (GY->BF)")
+        }
+    }
+    if asrt.has_min_gy_to_hand && pt0.graveyard_to_hand < asrt.min_gy_to_hand {
+        failures.push("Expected at least ${asrt.min_gy_to_hand} GY->Hand recursions, got ${pt0.graveyard_to_hand}")
+    }
+    let ti: u64 = 0u64
+    while ti < asrt.min_triggers_keys.len() {
+        let tk = asrt.min_triggers_keys[ti]
+        let req = asrt.min_triggers_vals[ti]
+        let actual: u32 = pt0.card_trigger_counts.get(tk) ?? 0u32
+        if actual < req {
+            failures.push("Expected >= $req triggers from '$tk', got $actual")
+        }
+        ti += 1u64
+    }
+    if asrt.has_min_opp_life_lost && opp_lost < asrt.min_opp_life_lost {
+        failures.push("Expected opponent to lose >= ${asrt.min_opp_life_lost} life, lost $opp_lost")
+    }
+    if asrt.has_max_opp_life && p1_final > asrt.max_opp_life {
+        failures.push("Expected opponent life <= ${asrt.max_opp_life}, got $p1_final")
+    }
+    if asrt.has_min_player_life && p0_final < asrt.min_player_life {
+        failures.push("Expected p0 life >= ${asrt.min_player_life}, got $p0_final")
+    }
+    for cb in asrt.cards_on_battlefield {
+        if !p0_bf.contains(cb) {
+            failures.push("Expected '$cb' on p0 battlefield")
+        }
+    }
+    for cg in asrt.cards_in_graveyard {
+        if !p0_gy.contains(cg) {
+            failures.push("Expected '$cg' in p0 graveyard")
+        }
+    }
+    for cnb in asrt.cards_not_on_battlefield {
+        if p0_bf.contains(cnb) {
+            failures.push("Expected '$cnb' NOT on p0 battlefield")
+        }
+    }
+    if asrt.has_player_won && p0_won != asrt.player_won {
+        failures.push("Expected p0 player_won=${asrt.player_won}, got $p0_won")
+    }
+
+    if g.trait_index.verify_mismatches > 0u64 {
+        failures.push("TraitIndex --verify detected ${g.trait_index.verify_mismatches} mismatches")
+    }
+    if g.combat_memo.verify_mismatches > 0u64 {
+        failures.push("CombatMemo --verify-memo detected ${g.combat_memo.verify_mismatches} mismatches")
+    }
+
+    ScenarioResult {
+        name: sc.name.clone(),
+        description: sc.description.clone(),
+        passed: failures.is_empty(),
+        duration_ms: dt_ms,
+        failures: move failures,
+        p0_initial_life: p0_init_life,
+        p0_final_life: p0_final,
+        p1_initial_life: p1_init_life,
+        p1_final_life: p1_final,
+        opponent_life_lost: opp_lost,
+        p0_won,
+        p0_battlefield: move p0_bf,
+        p0_graveyard: move p0_gy,
+        p0_hand: move p0_hand,
+        p1_battlefield: move p1_bf,
+        p1_graveyard: move p1_gy,
+        p0_telemetry: g.players[0].telemetry.clone(),
+        p1_telemetry: g.players[1].telemetry.clone(),
+        event_trace: g.event_trace.clone(),
+        trait_verify_checks: g.trait_index.verify_checks,
+        trait_verify_mismatches: g.trait_index.verify_mismatches,
+        memo_verify_checks: g.combat_memo.verify_checks,
+        memo_verify_mismatches: g.combat_memo.verify_mismatches,
+    }
+}
+
+pub fn run_scenario_suite_opts(
+    mut db: CardDb,
+    suite: ScenarioSuite,
+    verify_traits: bool,
+    verify_memo: bool,
+    use_fast_index: bool,
+) -> SuiteResult needs { std.sys.Fs } fails { ZipError } {
+    let results: Vec<ScenarioResult> = []
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    for sc in suite.scenarios {
+        let r = run_single_scenario_opts(mut db, sc, verify_traits, verify_memo, use_fast_index)?
+        if r.passed { passed += 1u64 } else { failed += 1u64 }
+        results.push(move r)
+    }
+    SuiteResult {
+        suite_name: suite.name.clone(),
+        total: results.len(),
+        passed,
+        failed,
+        results: move results,
+    }
+}
+
+pub fn run_scenario_suite(mut db: CardDb, suite: ScenarioSuite) -> SuiteResult needs { std.sys.Fs } fails { ZipError } {
+    run_scenario_suite_opts(mut db, suite, false, false, true)?
+}
+
+pub fn push_telemetry_json(mut b: std.bytes.Bytes, pt: PlayerTelemetry) {
+    b.push_str("{")
+    b.push_str("\"mulligans\": "); b.push_u64(pt.mulligans.to_u64())
+    b.push_str(", \"lands_played\": "); b.push_u64(pt.lands_played.to_u64())
+    b.push_str(", \"lands_by_turn_3\": "); b.push_u64(pt.lands_by_turn_3.to_u64())
+    b.push_str(", \"lands_by_turn_5\": "); b.push_u64(pt.lands_by_turn_5.to_u64())
+    b.push_str(", \"lands_by_turn_7\": "); b.push_u64(pt.lands_by_turn_7.to_u64())
+    b.push_str(", \"spells_cast\": "); b.push_u64(pt.spells_cast.to_u64())
+    b.push_str(", \"abilities_activated\": "); b.push_u64(pt.abilities_activated.to_u64())
+    b.push_str(", \"triggers_fired\": "); b.push_u64(pt.triggers_fired.to_u64())
+    b.push_str(", \"fizzled_count\": "); b.push_u64(pt.fizzled_count.to_u64())
+    b.push_str(", \"commander_casts\": "); b.push_u64(pt.commander_casts.to_u64())
+    b.push_str(", \"first_commander_turn\": "); b.push_i64(pt.first_commander_turn.to_i64())
+    b.push_str(", \"cards_sacrificed\": "); b.push_u64(pt.cards_sacrificed.to_u64())
+    b.push_str(", \"creatures_died\": "); b.push_u64(pt.creatures_died.to_u64())
+    b.push_str(", \"cards_milled\": "); b.push_u64(pt.cards_milled.to_u64())
+    b.push_str(", \"cards_discarded\": "); b.push_u64(pt.cards_discarded.to_u64())
+    b.push_str(", \"reanimations\": "); b.push_u64(pt.reanimations.to_u64())
+    b.push_str(", \"graveyard_to_hand\": "); b.push_u64(pt.graveyard_to_hand.to_u64())
+    b.push_str(", \"tokens_created\": "); b.push_u64(pt.tokens_created.to_u64())
+    b.push_str(", \"combat_damage_dealt\": "); b.push_u64(pt.combat_damage_dealt.to_u64())
+    b.push_str(", \"noncombat_damage_dealt\": "); b.push_u64(pt.noncombat_damage_dealt.to_u64())
+    b.push_str(", \"noncombat_drain_caused\": "); b.push_u64(pt.noncombat_drain_caused.to_u64())
+    b.push_str(", \"life_lost_total\": "); b.push_u64(pt.life_lost_total.to_u64())
+    b.push_str(", \"life_gained_total\": "); b.push_u64(pt.life_gained_total.to_u64())
+    b.push_str(", \"sacrificed_cards\": "); push_json_str_array(mut b, pt.sacrificed_cards)
+    b.push_str(", \"reanimated_cards\": "); push_json_str_array(mut b, pt.reanimated_cards)
+    b.push_str(", \"recurred_to_hand_cards\": "); push_json_str_array(mut b, pt.recurred_to_hand_cards)
+
+    b.push_str(", \"card_cast_counts\": {")
+    let ci: u64 = 0u64
+    while ci < pt.card_cast_order.len() {
+        if ci > 0u64 { b.push_str(", ") }
+        let ck = pt.card_cast_order[ci]
+        let cv: u32 = pt.card_cast_counts.get(ck) ?? 0u32
+        push_json_str(mut b, ck); b.push_str(": "); b.push_u64(cv.to_u64())
+        ci += 1u64
+    }
+    b.push_str("}, \"card_trigger_counts\": {")
+    let ti: u64 = 0u64
+    while ti < pt.card_trigger_order.len() {
+        if ti > 0u64 { b.push_str(", ") }
+        let tk = pt.card_trigger_order[ti]
+        let tv: u32 = pt.card_trigger_counts.get(tk) ?? 0u32
+        push_json_str(mut b, tk); b.push_str(": "); b.push_u64(tv.to_u64())
+        ti += 1u64
+    }
+    b.push_str("}}")
+}
+
+pub fn suite_result_to_json(sr: SuiteResult) -> str {
+    let b = std.bytes.Bytes.with_capacity(8192u64)
+    b.push_str("{\n  \"ok\": true,\n  \"suite_name\": ")
+    push_json_str(mut b, sr.suite_name)
+    b.push_str(",\n  \"total\": "); b.push_u64(sr.total)
+    b.push_str(",\n  \"passed\": "); b.push_u64(sr.passed)
+    b.push_str(",\n  \"failed\": "); b.push_u64(sr.failed)
+    let all_p = if sr.failed == 0u64 { "true" } else { "false" }
+    b.push_str(",\n  \"all_passed\": $all_p,\n  \"results\": [\n")
+    let i: u64 = 0u64
+    while i < sr.results.len() {
+        if i > 0u64 { b.push_str(",\n") }
+        let r = sr.results[i]
+        b.push_str("    {\"name\": "); push_json_str(mut b, r.name)
+        b.push_str(", \"description\": "); push_json_str(mut b, r.description)
+        let ps = if r.passed { "true" } else { "false" }
+        b.push_str(", \"passed\": $ps")
+        b.push_str(", \"duration_ms\": "); b.push_u64(r.duration_ms)
+        b.push_str(", \"failures\": "); push_json_str_array(mut b, r.failures)
+        b.push_str(", \"p0_initial_life\": "); b.push_i64(r.p0_initial_life.to_i64())
+        b.push_str(", \"p0_final_life\": "); b.push_i64(r.p0_final_life.to_i64())
+        b.push_str(", \"p1_initial_life\": "); b.push_i64(r.p1_initial_life.to_i64())
+        b.push_str(", \"p1_final_life\": "); b.push_i64(r.p1_final_life.to_i64())
+        b.push_str(", \"opponent_life_lost\": "); b.push_i64(r.opponent_life_lost.to_i64())
+        let ws = if r.p0_won { "true" } else { "false" }
+        b.push_str(", \"p0_won\": $ws")
+        b.push_str(", \"p0_battlefield\": "); push_json_str_array(mut b, r.p0_battlefield)
+        b.push_str(", \"p0_graveyard\": "); push_json_str_array(mut b, r.p0_graveyard)
+        b.push_str(", \"p0_hand\": "); push_json_str_array(mut b, r.p0_hand)
+        b.push_str(", \"p1_battlefield\": "); push_json_str_array(mut b, r.p1_battlefield)
+        b.push_str(", \"p1_graveyard\": "); push_json_str_array(mut b, r.p1_graveyard)
+        b.push_str(", \"p0_telemetry\": "); push_telemetry_json(mut b, r.p0_telemetry)
+        b.push_str(", \"p1_telemetry\": "); push_telemetry_json(mut b, r.p1_telemetry)
+        b.push_str(", \"event_trace\": "); push_json_str_array(mut b, r.event_trace)
+        b.push_str("}")
+        i += 1u64
+    }
+    b.push_str("\n  ]\n}\n")
+    b.to_str() ?? ""
+}

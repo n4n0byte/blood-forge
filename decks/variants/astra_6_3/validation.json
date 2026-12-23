@@ -1,0 +1,50 @@
+{
+  "ok": true,
+  "valid": true,
+  "deck_name": "Last Laugh",
+  "deck_path": "/Users/fyrewater/.t3/projects/mardu-mtg/decks/variants/astra_6_3/deck.dck",
+  "format": "Commander",
+  "commanders": [
+    "Alesha, Who Laughs at Fate"
+  ],
+  "color_identity": "BR",
+  "total_cards": 100,
+  "commander_cards": 1,
+  "main_cards": 99,
+  "avg_nonland_cmc": 2.59,
+  "creatures_power_le_2": 24,
+  "mana_curve": {
+    "0": 0,
+    "1": 13,
+    "2": 20,
+    "3": 22,
+    "4": 4,
+    "5": 3,
+    "6+": 2
+  },
+  "card_types": {
+    "Land": 36,
+    "Creature": 36,
+    "Instant": 7,
+    "Sorcery": 9,
+    "Artifact": 9,
+    "Enchantment": 3,
+    "Planeswalker": 0,
+    "Battle": 0
+  },
+  "color_pips": {
+    "W": 0,
+    "U": 0,
+    "B": 58,
+    "R": 10,
+    "G": 0,
+    "C": 0
+  },
+  "missing_cards": [],
+  "illegal_cards": [],
+  "color_identity_violations": [],
+  "unsupported_cards": [],
+  "ai_flagged_cards": [],
+  "errors": [],
+  "warnings": []
+}
